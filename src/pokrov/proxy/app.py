@@ -502,14 +502,74 @@ class GatewayRuntime:
 
         return profile_name, prof_cfg
 
-    def set_active_profile(self, profile_name: str) -> tuple[str, PokrovConfig]:
+    async def set_active_profile(
+        self,
+        profile_name: str,
+        *,
+        principal: str = "anonymous",
+        request_id: str | None = None,
+        session_id: str | None = None,
+    ) -> tuple[str, PokrovConfig]:
         """Validate and switch the gateway's active policy profile at runtime."""
-        self.services.config.get_profile(profile_name)
-        previous_profile = self.services.config.active_profile
-        updated_cfg = self.services.config.model_copy(update={"active_profile": profile_name})
+        target = _strip_control_chars(profile_name)
+        if not target:
+            raise ValueError("Policy profile name must not be empty.")
+        if self.services.config.server.workers > 1:
+            raise RuntimeError(
+                "Runtime profile switching is disabled when server.workers > 1 "
+                "(multi-worker state would diverge); update policy config and reload workers."
+            )
+        previous_cfg = self.services.config
+        previous_cfg.get_profile(target)
+        previous_profile = previous_cfg.active_profile
+        if target == previous_profile:
+            return previous_profile, previous_cfg
+
+        updated_cfg = previous_cfg.model_copy(update={"active_profile": target})
+
+        def _apply_policy_engine_cfg(cfg_to_apply: PokrovConfig) -> None:
+            if isinstance(self.services.policy_engine, DeclarativePolicyEngine):
+                self.services.policy_engine.set_config(cfg_to_apply)
+            else:
+                pe_set_cfg = getattr(self.services.policy_engine, "set_config", None)
+                if callable(pe_set_cfg):
+                    pe_set_cfg(cfg_to_apply)
+
         self.services.config = updated_cfg
-        if isinstance(self.services.policy_engine, DeclarativePolicyEngine):
-            self.services.policy_engine.set_config(updated_cfg)
+        policy_updated = False
+        try:
+            _apply_policy_engine_cfg(updated_cfg)
+            policy_updated = True
+            if isinstance(self.services.pipeline, PokrovDetectionPipeline):
+                self.services.pipeline.set_config(updated_cfg)
+            else:
+                pipe_set_cfg = getattr(self.services.pipeline, "set_config", None)
+                if callable(pipe_set_cfg):
+                    pipe_set_cfg(updated_cfg)
+        except Exception:
+            self.services.config = previous_cfg
+            if policy_updated:
+                with contextlib.suppress(Exception):
+                    _apply_policy_engine_cfg(previous_cfg)
+            raise
+
+        req_id = request_id or uuid.uuid4().hex
+        sid = session_id or f"policy-{req_id[:8]}"
+        await self.emit_audit(
+            request_id=req_id,
+            session_id=sid,
+            principal=principal,
+            control_point=ControlPoint.USER_INPUT,
+            action=Action.FLAG,
+            categories=(),
+            detections=(),
+            evasion_detected=False,
+            upstream="pokrov-policy",
+            profile=target,
+            latency_ms=0.0,
+            compliance_refs=(),
+            reason=f"Active policy profile switched from '{previous_profile}' to '{target}'.",
+        )
         return previous_profile, updated_cfg
 
     def extract_requested_upstream(self, headers: Mapping[str, str]) -> str | None:
@@ -696,6 +756,7 @@ class GatewayRuntime:
         control_point: ControlPoint,
         profile: str,
         prof_cfg: ProfileConfig | None = None,
+        audit_upstream: str = "none",
     ) -> JSONResponse | None:
         """Check per-profile quotas and return HTTP 429 JSONResponse with ``Retry-After``."""
         estimated_tokens = max(1, (prompt_chars + 3) // 4) if prompt_chars > 0 else 0
@@ -720,7 +781,7 @@ class GatewayRuntime:
             categories=(),
             detections=(),
             evasion_detected=False,
-            upstream="none",
+            upstream=audit_upstream,
             profile=profile,
             latency_ms=latency_ms,
             compliance_refs=(),
@@ -873,9 +934,11 @@ class GatewayRuntime:
         roles: Sequence[str] | None = None,
         prof_cfg: ProfileConfig | None = None,
         mask_route_local: bool = False,
+        vault: VaultBackend | None = None,
     ) -> tuple[list[str], int]:
         """Apply single-pass masking via granular category/rule actions and ``turn_spans``."""
         scoped_sid = self.vault_scope(principal, session_id)
+        effective_vault = vault if vault is not None else self.services.vault
 
         eff_cat_actions: dict[EntityCategory, Action] = dict(decision.category_actions)
         eff_rule_actions: dict[str, Action] = dict(decision.rule_actions)
@@ -946,7 +1009,7 @@ class GatewayRuntime:
                 text,
                 det_list,
                 action=decision.action,
-                vault=self.services.vault,
+                vault=effective_vault,
                 session_id=scoped_sid,
                 category_actions=eff_cat_actions,
                 rule_actions=eff_rule_actions,
@@ -1301,6 +1364,47 @@ class _BodyTooLargeError(Exception):
     """Internal sentinel raised when streamed request body exceeds ``max_request_bytes``."""
 
 
+_UI_API_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"cache-control", b"no-store"),
+    (b"pragma", b"no-cache"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+)
+
+
+def _is_ui_or_api_path(path: str) -> bool:
+    return path == "/ui" or path.startswith("/ui/") or path == "/api" or path.startswith("/api/")
+
+
+class _UiApiSecurityHeadersMiddleware:
+    """Pure ASGI middleware guaranteeing security/cache headers on ``/ui`` and ``/api/*``."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http" or not _is_ui_or_api_path(str(scope.get("path", ""))):
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", ()))
+                present = {k.lower() for k, _ in raw_headers}
+                for key, val in _UI_API_SECURITY_HEADERS:
+                    if key not in present:
+                        raw_headers.append((key, val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_headers)
+
+
 class InspectContextRequest(BaseModel):
     """Request payload for ``POST /v1/inspect/context`` (RAG checkpoint)."""
 
@@ -1339,6 +1443,7 @@ def create_app(services: GatewayServices) -> FastAPI:
         lifespan=lifespan,
     )
     app.add_middleware(_MaxBodySizeMiddleware, max_bytes=services.config.server.max_request_bytes)
+    app.add_middleware(_UiApiSecurityHeadersMiddleware)
     app.state.services = services
     app.state.audit_dispatcher = dispatcher
     app.state.gateway = runtime
