@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import shutil
+import subprocess
 import uuid
 import zipfile
 from datetime import UTC, datetime, timedelta
@@ -107,7 +110,7 @@ def _make_ui_config(
 
 
 def test_ui_static_assets_airgapped_and_xss_safe() -> None:
-    """UI HTML/CSS/JS must contain zero external URLs and zero dangerous DOM sinks."""
+    """UI HTML/CSS/JS must contain zero external URLs, CSS url(), inline handlers, or XSS sinks."""
     index_html = (UI_STATIC_DIR / "index.html").read_text(encoding="utf-8")
     styles_css = (UI_STATIC_DIR / "styles.css").read_text(encoding="utf-8")
     app_js = (UI_STATIC_DIR / "app.js").read_text(encoding="utf-8")
@@ -121,13 +124,38 @@ def test_ui_static_assets_airgapped_and_xss_safe() -> None:
         assert "http://" not in lowered, f"External http:// URL found in {name}"
         assert "https://" not in lowered, f"External https:// URL found in {name}"
         assert "//cdn" not in lowered, f"Protocol-relative CDN found in {name}"
+        assert not re.search(r'(?:src|href)\s*=\s*["\']?//', content, re.IGNORECASE), (
+            f"Protocol-relative URL found in {name}"
+        )
         assert "@import" not in lowered, f"CSS @import found in {name}"
+        assert not re.search(r"\burl\s*\(", content, re.IGNORECASE), (
+            f"CSS url(...) reference found in {name}"
+        )
 
     assert '<script src="/ui/static/app.js"></script>' in index_html
     assert '<link rel="stylesheet" href="/ui/static/styles.css">' in index_html
+    assert re.search(
+        r'<textarea\b[^>]*\bid="pg-input"[^>]*\bmaxlength="50000"',
+        index_html,
+    ), '#pg-input textarea must enforce maxlength="50000"'
+    assert not re.search(r"\bon[a-z]+\s*=", index_html, re.IGNORECASE), (
+        "Inline on*= event handler found in index.html"
+    )
 
-    for sink in (".innerhtml", ".outerhtml", "document.write", "eval("):
-        assert sink not in app_js.lower(), f"Unsafe JS DOM sink {sink!r} found in app.js"
+    xss_patterns = (
+        (r"\.innerhtml\b", ".innerHTML"),
+        (r"\.outerhtml\b", ".outerHTML"),
+        (r"\bdocument\.write\b", "document.write"),
+        (r"\beval\s*\(", "eval("),
+        (r"\binsertadjacenthtml\b", "insertAdjacentHTML"),
+        (r"\bnew\s+function\b", "new Function"),
+        (r"javascript\s*:", "javascript:"),
+    )
+    for name, content in (("app.js", app_js), ("index.html", index_html)):
+        for pattern, label in xss_patterns:
+            assert not re.search(pattern, content, re.IGNORECASE), (
+                f"Unsafe XSS sink {label!r} found in {name}"
+            )
 
 
 async def test_ui_html_static_security_headers_and_disabled_flag(tmp_path: Path) -> None:
@@ -1526,3 +1554,948 @@ async def test_policy_yandex_empty_envs_principal_audit_workers_409_demo_and_413
         monkeypatch.setenv("YANDEX_FOLDER_ID", "b1gfolder")
         pol2 = (await yc_client.get("/api/policy")).json()["upstreams"]
         assert next(u for u in pol2 if u["name"] == "yc-plain")["status"] == "ready"
+
+
+_NODE_APP_JS_HARNESS = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const appJsPath = process.argv[2];
+const appJsCode = fs.readFileSync(appJsPath, "utf8");
+
+function createClassList(initial) {
+  const set = new Set((initial || "").split(/\s+/).filter(Boolean));
+  return {
+    add(...cls) { cls.forEach((c) => set.add(c)); },
+    remove(...cls) { cls.forEach((c) => set.delete(c)); },
+    contains(c) { return set.has(c); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) { set.add(c); return true; }
+      set.delete(c); return false;
+    },
+    toString() { return Array.from(set).join(" "); }
+  };
+}
+
+class FakeNode {
+  constructor(tag, id, className) {
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.id = id || "";
+    this._attrs = Object.create(null);
+    this._listeners = Object.create(null);
+    this.children = [];
+    this.childNodes = this.children;
+    this.style = {};
+    this.title = "";
+    this.type = "";
+    this.disabled = false;
+    this.checked = false;
+    this._value = "";
+    this.href = "";
+    this.download = "";
+    this.colSpan = 1;
+    this._text = "";
+    this.classList = createClassList(className || "");
+  }
+  get className() { return this.classList.toString(); }
+  set className(v) { this.classList = createClassList(v || ""); }
+  get firstChild() { return this.children[0] || null; }
+  get options() { return this.children.filter((c) => c.tagName === "OPTION"); }
+  get value() {
+    if (this.tagName === "SELECT" && !this._value && this.options.length) {
+      return this.options[0].value;
+    }
+    return this._value;
+  }
+  set value(v) { this._value = String(v); }
+  get textContent() {
+    if (this.children.length) {
+      return this.children.map((c) => c.textContent).join("");
+    }
+    return this._text;
+  }
+  set textContent(v) {
+    this.children.length = 0;
+    this._text = v === undefined || v === null ? "" : String(v);
+  }
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) this.children.splice(idx, 1);
+    return child;
+  }
+  setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
+  addEventListener(type, fn) {
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+  }
+  dispatchEvent(type, ev) {
+    const list = this._listeners[type] || [];
+    for (const fn of list) {
+      fn.call(this, ev || { preventDefault() {} });
+    }
+  }
+  click() {
+    this.clicked = (this.clicked || 0) + 1;
+    this.dispatchEvent("click");
+  }
+}
+
+class FakeTextNode {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = String(text);
+  }
+}
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(k, String(v)); },
+    removeItem(k) { map.delete(k); }
+  };
+}
+
+function createThrowingStorage() {
+  const err = () => {
+    const e = new Error("Storage blocked");
+    e.name = "SecurityError";
+    return e;
+  };
+  return {
+    getItem() { throw err(); },
+    setItem() { throw err(); },
+    removeItem() { throw err(); }
+  };
+}
+
+function createHarness(options) {
+  const opts = options || {};
+  const byId = Object.create(null);
+  function reg(id, tag, className) {
+    const n = new FakeNode(tag || "div", id, className || "");
+    byId[id] = n;
+    return n;
+  }
+
+  reg("hdr-profile", "strong");
+  reg("btn-auth-toggle", "button");
+  reg("btn-theme-toggle", "button");
+  reg("auth-bar", "section", "auth-bar hidden");
+  reg("auth-msg", "span");
+  reg("api-key-input", "input");
+  reg("btn-api-key-save", "button");
+  reg("btn-api-key-clear", "button");
+
+  const tabPlayground = reg("tab-playground", "section", "tab-panel active");
+  const tabAudit = reg("tab-audit", "section", "tab-panel");
+  const tabPolicy = reg("tab-policy", "section", "tab-panel");
+
+  const tabBtnPlayground = new FakeNode("button", "", "tab-btn active");
+  tabBtnPlayground.setAttribute("data-tab", "playground");
+  const tabBtnAudit = new FakeNode("button", "", "tab-btn");
+  tabBtnAudit.setAttribute("data-tab", "audit");
+  const tabBtnPolicy = new FakeNode("button", "", "tab-btn");
+  tabBtnPolicy.setAttribute("data-tab", "policy");
+
+  reg("presets-container", "div");
+  const pgProfile = reg("pg-profile", "select");
+  for (const name of ["balanced-152fz", "strict-fstec-117", "dev-audit"]) {
+    const o = new FakeNode("option");
+    o.value = name;
+    o.textContent = name;
+    pgProfile.appendChild(o);
+  }
+  pgProfile.value = "balanced-152fz";
+
+  const pgCp = reg("pg-control-point", "select");
+  pgCp.value = "user_input";
+  const pgRec = reg("pg-record-audit", "input");
+  pgRec.checked = true;
+  reg("btn-pg-run", "button");
+  reg("pg-input", "textarea");
+  reg("pg-empty-hint", "div");
+  reg("pg-results", "div", "hidden");
+  reg("res-action-badge", "div");
+  reg("res-router-badge", "div");
+  reg("res-router-sub", "div");
+  reg("res-latency", "div");
+  reg("res-layers", "div");
+  reg("res-det-count", "div");
+  reg("res-evasion", "div");
+  reg("res-cp-label", "span");
+  reg("res-highlighted", "div");
+  reg("btn-copy-masked", "button");
+  reg("res-masked-note", "div", "info-banner hidden");
+  reg("res-masked", "pre");
+  reg("res-spans-body", "tbody");
+  reg("res-compliance-list", "div");
+
+  reg("kpi-total", "div");
+  reg("kpi-pii", "div");
+  reg("kpi-blocked", "div");
+  reg("kpi-masked", "div");
+  reg("kpi-local", "div");
+  reg("kpi-p95", "div");
+  reg("audit-status-text", "span");
+  reg("category-bars", "div");
+  const fltAction = reg("flt-action", "select");
+  fltAction.value = "";
+  const fltCat = reg("flt-category", "select");
+  const allCatOpt = new FakeNode("option");
+  allCatOpt.value = "";
+  allCatOpt.textContent = "Все категории";
+  fltCat.appendChild(allCatOpt);
+  fltCat.value = "";
+  reg("flt-autorefresh", "input");
+  reg("btn-audit-refresh", "button");
+  reg("audit-events-body", "tbody");
+
+  reg("policy-mode-note", "p");
+  reg("policy-hash-val", "span");
+  reg("profiles-grid", "div");
+  reg("upstreams-body", "tbody");
+  reg("btn-copy-yaml", "button");
+  reg("policy-yaml-view", "pre");
+  reg("legal-disclaimer", "p");
+
+  const exportDocxBtn = new FakeNode("button", "", "btn-export");
+  exportDocxBtn.setAttribute("data-fmt", "docx");
+
+  const docEl = new FakeNode("html");
+  docEl.setAttribute("data-theme", "dark");
+  const body = new FakeNode("body");
+
+  const documentObj = {
+    documentElement: docEl,
+    body,
+    hidden: false,
+    visibilityState: "visible",
+    createElement(tag) { return new FakeNode(tag); },
+    createTextNode(txt) { return new FakeTextNode(txt); },
+    getElementById(id) { return byId[id] || null; },
+    querySelectorAll(sel) {
+      if (sel === ".tab-btn") return [tabBtnPlayground, tabBtnAudit, tabBtnPolicy];
+      if (sel === ".tab-panel") return [tabPlayground, tabAudit, tabPolicy];
+      if (sel === ".btn-export") return [exportDocxBtn];
+      return [];
+    }
+  };
+
+  const alerts = [];
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const timeouts = [];
+  const revokedUrls = [];
+  let blobSeq = 0;
+
+  const fetchCalls = [];
+  const fetchHandler = opts.fetchHandler || (async () => jsonResp(200, {}));
+
+  const windowObj = {
+    sessionStorage: opts.sessionStorage || createMemoryStorage(),
+    localStorage: opts.localStorage || createMemoryStorage(),
+    AbortController,
+    URLSearchParams,
+    URL: {
+      createObjectURL() { return "blob:pokrov-" + (++blobSeq); },
+      revokeObjectURL(u) { revokedUrls.push(u); }
+    },
+    alert(msg) { alerts.push(String(msg)); },
+    setInterval(fn, ms) {
+      const id = nextIntervalId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); },
+    setTimeout(fn, ms) {
+      const entry = { fn, ms, ran: false };
+      timeouts.push(entry);
+      return timeouts.length;
+    },
+    fetch(url, fetchOpts) {
+      const rec = { url, opts: fetchOpts || {} };
+      fetchCalls.push(rec);
+      return fetchHandler(url, fetchOpts || {}, rec);
+    }
+  };
+
+  const navigatorObj = {
+    clipboard: opts.clipboard || {
+      writeText() { return Promise.resolve(); }
+    }
+  };
+
+  const sandbox = {
+    window: windowObj,
+    document: documentObj,
+    navigator: navigatorObj,
+    AbortController,
+    URLSearchParams,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Math,
+    JSON,
+    Error,
+    Promise,
+    encodeURIComponent,
+    isFinite
+  };
+
+  vm.runInNewContext(appJsCode, sandbox, { filename: "app.js" });
+
+  return {
+    byId,
+    document: documentObj,
+    window: windowObj,
+    alerts,
+    intervals,
+    timeouts,
+    revokedUrls,
+    fetchCalls,
+    tabButtons: { playground: tabBtnPlayground, audit: tabBtnAudit, policy: tabBtnPolicy },
+    exportDocxBtn
+  };
+}
+
+function jsonResp(status, body) {
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    async json() { return body; },
+    async blob() { return { size: 4 }; }
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flush() {
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setImmediate(r));
+  }
+}
+
+function makePlaygroundPayload(overrides) {
+  return Object.assign({
+    action: "mask_reversible",
+    action_label_ru: "Маскирование",
+    blocked: false,
+    reason: "",
+    masking_applied: true,
+    masked_text: "<PKR:RU_PASSPORT:1>",
+    latency_ms: 1.5,
+    layers_executed: ["L0", "L1"],
+    detections_count: 1,
+    evasion_detected: false,
+    control_point_label_ru: "Входной запрос",
+    router: { decision: "local", label_ru: "Локальный", upstream: "mock-local", model: "mock" },
+    spans: [],
+    compliance_refs: []
+  }, overrides || {});
+}
+
+function mkProfile(name, isActive, rank, allowCloud, rpm, rules) {
+  return {
+    name,
+    is_active: isActive,
+    strictness_rank: rank,
+    can_switch_to: true,
+    allow_cloud_upstreams: allowCloud,
+    quotas: { rpm, max_prompt_chars: 50000 },
+    rules_count: rules,
+    custom_patterns_count: 0
+  };
+}
+
+function mkSpan(start, end, severity, label, action) {
+  return {
+    start,
+    end,
+    severity,
+    category_label_ru: label,
+    action,
+    detector: "re",
+    confidence: 0.99,
+    span_source: "raw",
+    evasion_techniques: [],
+    masked_preview: "*",
+    value_hmac: "abcdef1234567890"
+  };
+}
+
+function mkEvent(id, action, severity) {
+  return {
+    event_id: id,
+    request_id: "r-" + id,
+    timestamp: "2026-12-05T10:00:00Z",
+    action,
+    severity,
+    control_point: "user_input",
+    categories: ["ru_passport"],
+    upstream: "mock-local",
+    policy_profile: "strict-fstec-117",
+    latency_ms: 1.0
+  };
+}
+
+function makePolicyPayload(overrides) {
+  return Object.assign({
+    active_profile: "strict-fstec-117",
+    policy_hash: "abcdef1234567890abcdef",
+    demo_mode: true,
+    policy_yaml: "active_profile: strict-fstec-117\n",
+    legal_disclaimer: "Disclaimer",
+    profiles: [
+      mkProfile("balanced-152fz", false, 2, true, 60, 10),
+      mkProfile("strict-fstec-117", true, 3, false, 30, 12),
+      mkProfile("dev-audit", false, 1, true, 120, 5)
+    ],
+    upstreams: []
+  }, overrides || {});
+}
+
+function makeStatsPayload(overrides) {
+  return Object.assign({
+    active_profile: "strict-fstec-117",
+    total_requests: 2,
+    pii_leaks_stopped: 1,
+    blocked_count: 1,
+    masked_count: 1,
+    routed_local_count: 0,
+    p95_latency_ms: 2.5,
+    audit_enabled: true,
+    queue_size: 0,
+    by_category: { ru_passport: 1 },
+    category_labels_ru: { ru_passport: "Паспорт РФ" },
+    action_labels_ru: {},
+    control_point_labels_ru: {}
+  }, overrides || {});
+}
+
+async function runAllTests() {
+  let unhandledRejections = 0;
+  process.on("unhandledRejection", () => { unhandledRejections += 1; });
+
+  // --- TEST 1, 2 & 9: Non-BMP, overlapping spans, #pg-profile, route_local ---
+  {
+    let policyPayload = makePolicyPayload();
+    let pgResponder = () => jsonResp(200, makePlaygroundPayload());
+    const h = createHarness({
+      fetchHandler: async (url, opts) => {
+        if (url === "/api/playground/presets") return jsonResp(200, { presets: [] });
+        if (url === "/api/policy") return jsonResp(200, policyPayload);
+        if (url === "/api/stats") return jsonResp(200, makeStatsPayload());
+        if (url.startsWith("/api/events")) return jsonResp(200, { events: [] });
+        if (url === "/api/playground") return pgResponder(opts);
+        return jsonResp(200, {});
+      }
+    });
+    await flush();
+
+    // #pg-profile follows active_profile before manual change
+    assert.strictEqual(h.byId["pg-profile"].value, "strict-fstec-117");
+
+    // Manual change is preserved if still in profiles
+    h.byId["pg-profile"].value = "dev-audit";
+    h.byId["pg-profile"].dispatchEvent("change");
+    h.tabButtons.policy.click();
+    await flush();
+    assert.strictEqual(h.byId["pg-profile"].value, "dev-audit");
+
+    // If manually chosen profile disappears from profiles, fall back to active_profile
+    policyPayload = makePolicyPayload({
+      profiles: makePolicyPayload().profiles.filter((p) => p.name !== "dev-audit")
+    });
+    h.tabButtons.policy.click();
+    await flush();
+    assert.strictEqual(h.byId["pg-profile"].value, "strict-fstec-117");
+
+    // Non-BMP / emoji and mathematical homoglyph span slicing without UTF-16 shift
+    const emojiText = "🔒 Паспорт 4512 654321";
+    h.byId["pg-input"].value = emojiText;
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      spans: [mkSpan(10, 21, "high", "Паспорт РФ", "mask_reversible")]
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    const hlNodes = h.byId["res-highlighted"].children;
+    assert.strictEqual(h.byId["res-highlighted"].textContent, emojiText);
+    const marksEmoji = hlNodes.filter((n) => n.tagName === "MARK");
+    assert.strictEqual(marksEmoji.length, 1);
+    assert.strictEqual(marksEmoji[0].textContent, "4512 654321");
+
+    const homoglyphText = "𝐀𝐁 4512 654321";
+    h.byId["pg-input"].value = homoglyphText;
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      spans: [
+        mkSpan(3, 14, "high", "Паспорт РФ", "mask_reversible"),
+        mkSpan(null, 5, "critical", "NullStart", "block"),
+        mkSpan("", 5, "critical", "EmptyStart", "block")
+      ]
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-highlighted"].textContent, homoglyphText);
+    const marksHomo = h.byId["res-highlighted"].children.filter((n) => n.tagName === "MARK");
+    assert.strictEqual(marksHomo.length, 1);
+    assert.strictEqual(marksHomo[0].textContent, "4512 654321");
+
+    // Clamping out-of-range indices
+    h.byId["pg-input"].value = "🔒ab";
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      spans: [mkSpan(-5, 999, "low", "Clamped", "flag")]
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-highlighted"].textContent, "🔒ab");
+    assert.strictEqual(h.byId["res-highlighted"].children.length, 1);
+    assert.strictEqual(h.byId["res-highlighted"].children[0].tagName, "MARK");
+
+    // Nested spans [0, 20) + [5, 10) and invalid end <= start
+    const nestedText = "0123456789abcdefghij";
+    h.byId["pg-input"].value = nestedText;
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      spans: [
+        mkSpan(0, 20, "medium", "ПДн", "mask"),
+        mkSpan(5, 10, "critical", "Секрет", "block"),
+        mkSpan(10, 10, "critical", "Empty", "block"),
+        mkSpan(15, 12, "critical", "Reversed", "block")
+      ]
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-highlighted"].textContent, nestedText);
+    const nestedMarks = h.byId["res-highlighted"].children.filter((n) => n.tagName === "MARK");
+    const innerMark = nestedMarks.find((m) => m.textContent === "56789");
+    assert.ok(innerMark, "Inner nested segment must be highlighted");
+    assert.ok(
+      innerMark.classList.contains("hl-sev-critical"),
+      "Severity must escalate to critical"
+    );
+    assert.ok(
+      innerMark.title.includes("ПДн (mask)") && innerMark.title.includes("Секрет (block)")
+    );
+
+    // Partially overlapping spans [0, 20) + [10, 25)
+    const overlapText = "0123456789abcdefghijklmno";
+    h.byId["pg-input"].value = overlapText;
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      spans: [
+        mkSpan(0, 20, "medium", "ПДн", "mask"),
+        mkSpan(10, 25, "high", "Инъекция", "route_local")
+      ]
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-highlighted"].textContent, overlapText);
+    const ovMarks = h.byId["res-highlighted"].children.filter((n) => n.tagName === "MARK");
+    assert.strictEqual(ovMarks.length, 3);
+    assert.strictEqual(ovMarks[0].textContent, "0123456789");
+    assert.ok(ovMarks[0].classList.contains("hl-sev-medium"));
+    assert.strictEqual(ovMarks[1].textContent, "abcdefghij");
+    assert.ok(ovMarks[1].classList.contains("hl-sev-high"));
+    assert.ok(
+      ovMarks[1].title.includes("ПДн (mask)") &&
+      ovMarks[1].title.includes("Инъекция (route_local)")
+    );
+    assert.strictEqual(ovMarks[2].textContent, "klmno");
+    assert.ok(ovMarks[2].classList.contains("hl-sev-high"));
+
+    // route_local banner: hidden for action="allow" even when router.decision="local"
+    h.byId["pg-input"].value = "Привет";
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      action: "allow",
+      masking_applied: false,
+      masked_text: "Привет",
+      router: { decision: "local", label_ru: "Локальный", upstream: "mock-local", model: "mock" }
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-masked-note"].classList.contains("hidden"), true);
+
+    // route_local banner: shown when data.action === "route_local"
+    pgResponder = () => jsonResp(200, makePlaygroundPayload({
+      action: "route_local",
+      masking_applied: false,
+      masked_text: "Паспорт ...",
+      router: { decision: "local", label_ru: "Локальный", upstream: "mock-local", model: "mock" }
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["res-masked-note"].classList.contains("hidden"), false);
+    assert.ok(h.byId["res-masked-note"].textContent.includes("route_local"));
+  }
+
+  // --- TEST 3 & 4: Bearer auth headers & FastAPI 422 detail[] parsing ---
+  {
+    let pgResp = jsonResp(200, makePlaygroundPayload());
+    const h = createHarness({
+      fetchHandler: async (url) => {
+        if (url === "/api/playground") return pgResp;
+        if (url === "/api/policy") return jsonResp(200, makePolicyPayload());
+        if (url === "/api/stats") return jsonResp(200, makeStatsPayload());
+        if (url.startsWith("/api/events")) return jsonResp(200, { events: [] });
+        return jsonResp(200, { presets: [] });
+      }
+    });
+    await flush();
+
+    // Bearer token (including case-insensitive lowercase)
+    h.fetchCalls.length = 0;
+    h.byId["api-key-input"].value = "Bearer tok";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(h.fetchCalls[0].opts.headers["Authorization"], "Bearer tok");
+    assert.strictEqual(h.fetchCalls[0].opts.headers["X-Pokrov-Api-Key"], undefined);
+
+    h.fetchCalls.length = 0;
+    h.byId["api-key-input"].value = "bearer   tok2";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(h.fetchCalls[0].opts.headers["Authorization"], "Bearer tok2");
+    assert.strictEqual(h.fetchCalls[0].opts.headers["X-Pokrov-Api-Key"], undefined);
+
+    // Plain API key
+    h.fetchCalls.length = 0;
+    h.byId["api-key-input"].value = "tok";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(h.fetchCalls[0].opts.headers["X-Pokrov-Api-Key"], "tok");
+    assert.strictEqual(h.fetchCalls[0].opts.headers["Authorization"], undefined);
+
+    // Empty token after "Bearer " is ignored
+    h.fetchCalls.length = 0;
+    h.byId["api-key-input"].value = "Bearer   ";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(h.fetchCalls[0].opts.headers["Authorization"], undefined);
+    assert.strictEqual(h.fetchCalls[0].opts.headers["X-Pokrov-Api-Key"], undefined);
+
+    // FastAPI 422 detail[] array -> "A; B" without [object Object]
+    h.alerts.length = 0;
+    h.byId["pg-input"].value = "test";
+    pgResp = jsonResp(422, { detail: [{ msg: "A" }, { msg: "B" }] });
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.alerts.length, 1);
+    assert.ok(h.alerts[0].includes("A; B"));
+    assert.ok(!h.alerts[0].includes("[object Object]"));
+
+    // Fallback to error.message
+    h.alerts.length = 0;
+    pgResp = jsonResp(400, { error: { message: "Custom backend error" } });
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.ok(h.alerts[0].includes("Custom backend error"));
+
+    // Fallback to HTTP <status> when detail[] has no msg
+    h.alerts.length = 0;
+    pgResp = jsonResp(422, { detail: [{}] });
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.ok(h.alerts[0].includes("HTTP 422"));
+    assert.ok(!h.alerts[0].includes("[object Object]"));
+  }
+
+  // --- TEST 5 & 6: Key clear DOM cleanup + Playground & Audit races ---
+  {
+    let pgQueue = [];
+    let eventsQueue = [];
+    const h = createHarness({
+      fetchHandler: async (url, opts) => {
+        if (url === "/api/playground/presets") {
+          return jsonResp(200, {
+            presets: [
+              { id: "p1", title: "Preset 1", description: "d1", text: "text-one" },
+              { id: "p2", title: "Preset 2", description: "d2", text: "text-two" }
+            ]
+          });
+        }
+        if (url === "/api/policy") return jsonResp(200, makePolicyPayload());
+        if (url === "/api/stats") return jsonResp(200, makeStatsPayload());
+        if (url.startsWith("/api/events")) {
+          if (eventsQueue.length) {
+            const d = eventsQueue.shift();
+            d.signal = opts.signal;
+            return d.promise;
+          }
+          return jsonResp(200, { events: [mkEvent("e0", "block", "high")] });
+        }
+        if (url === "/api/playground") {
+          if (pgQueue.length) {
+            const d = pgQueue.shift();
+            d.signal = opts.signal;
+            return d.promise;
+          }
+          return jsonResp(200, makePlaygroundPayload({ masked_text: "fresh-after-clear" }));
+        }
+        return jsonResp(200, {});
+      }
+    });
+    await flush();
+
+    // Race on presets: rapid click Preset 1 then Preset 2, req1 resolves AFTER req2
+    const d1 = deferred();
+    const d2 = deferred();
+    pgQueue.push(d1, d2);
+    const presetBtns = h.byId["presets-container"].children;
+    assert.strictEqual(presetBtns.length, 2);
+    presetBtns[0].click();
+    presetBtns[1].click();
+    assert.strictEqual(d1.signal.aborted, true, "First playground request must be aborted");
+    assert.strictEqual(d2.signal.aborted, false);
+
+    d2.resolve(jsonResp(200, makePlaygroundPayload({ masked_text: "RESULT-2" })));
+    await flush();
+    assert.strictEqual(h.byId["res-masked"].textContent, "RESULT-2");
+
+    // Late resolution of stale req1 must be discarded
+    d1.resolve(jsonResp(200, makePlaygroundPayload({ masked_text: "STALE-1" })));
+    await flush();
+    assert.strictEqual(h.byId["res-masked"].textContent, "RESULT-2");
+    assert.strictEqual(h.alerts.length, 0);
+
+    // AbortError must not trigger window.alert
+    const dAbort = deferred();
+    const dNext = deferred();
+    pgQueue.push(dAbort, dNext);
+    h.byId["btn-pg-run"].click();
+    h.byId["btn-pg-run"].click();
+    const abortErr = new Error("aborted");
+    abortErr.name = "AbortError";
+    dAbort.reject(abortErr);
+    dNext.resolve(jsonResp(200, makePlaygroundPayload({ masked_text: "AFTER-ABORT" })));
+    await flush();
+    assert.strictEqual(h.alerts.length, 0);
+    assert.strictEqual(h.byId["res-masked"].textContent, "AFTER-ABORT");
+
+    // Race on Audit filters: req1 resolves AFTER req2
+    const ev1 = deferred();
+    const ev2 = deferred();
+    eventsQueue.push(ev1, ev2);
+    h.byId["flt-action"].value = "block";
+    h.byId["flt-action"].dispatchEvent("change");
+    await flush();
+    h.byId["flt-action"].value = "mask";
+    h.byId["flt-action"].dispatchEvent("change");
+    await flush();
+    assert.strictEqual(ev1.signal.aborted, true, "First audit events request must be aborted");
+    ev2.resolve(jsonResp(200, { events: [mkEvent("ev-new", "mask", "medium")] }));
+    await flush();
+    ev1.resolve(jsonResp(200, { events: [mkEvent("ev-stale", "block", "critical")] }));
+    await flush();
+    assert.ok(h.byId["audit-events-body"].textContent.includes("ev-new"));
+    assert.ok(!h.byId["audit-events-body"].textContent.includes("ev-stale"));
+
+    // Clear API key while request is in flight: aborts, stops auto-refresh, clears views
+    h.byId["flt-autorefresh"].checked = true;
+    h.byId["flt-autorefresh"].dispatchEvent("change");
+    assert.strictEqual(h.intervals.size, 1);
+
+    const dInFlight = deferred();
+    pgQueue.push(dInFlight);
+    h.byId["pg-input"].value = "sensitive text";
+    h.byId["btn-pg-run"].click();
+    assert.strictEqual(h.byId["btn-pg-run"].disabled, true);
+
+    h.byId["btn-api-key-clear"].click();
+    assert.strictEqual(dInFlight.signal.aborted, true);
+    assert.strictEqual(h.intervals.size, 0, "Auto-refresh timer must stop on key clear");
+    assert.strictEqual(h.byId["flt-autorefresh"].checked, false);
+    assert.strictEqual(h.byId["btn-pg-run"].disabled, false);
+    assert.strictEqual(h.byId["policy-yaml-view"].textContent, "");
+    assert.strictEqual(h.byId["audit-events-body"].children.length, 0);
+    assert.strictEqual(h.byId["profiles-grid"].children.length, 0);
+    assert.strictEqual(h.byId["pg-results"].classList.contains("hidden"), true);
+    assert.strictEqual(h.byId["res-masked"].textContent, "");
+    assert.strictEqual(h.byId["res-highlighted"].children.length, 0);
+
+    // Subsequent runPlayground works because #pg-results skeleton was preserved
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.byId["pg-results"].classList.contains("hidden"), false);
+    assert.strictEqual(h.byId["res-masked"].textContent, "fresh-after-clear");
+  }
+
+  // --- TEST 7: Delayed revokeObjectURL & auto-refresh pause conditions ---
+  {
+    let statsMode = "ok";
+    let pendingStats = null;
+    let statsCallCount = 0;
+    const h = createHarness({
+      fetchHandler: async (url) => {
+        if (url === "/api/stats") {
+          statsCallCount += 1;
+          if (statsMode === "401") return jsonResp(401, { detail: "Unauthorized" });
+          if (statsMode === "hang") {
+            pendingStats = deferred();
+            return pendingStats.promise;
+          }
+          return jsonResp(200, makeStatsPayload());
+        }
+        if (url.startsWith("/api/events")) return jsonResp(200, { events: [] });
+        if (url === "/api/policy") return jsonResp(200, makePolicyPayload());
+        if (url === "/api/playground/presets") return jsonResp(200, { presets: [] });
+        if (url.startsWith("/api/reports/")) return jsonResp(200, {});
+        return jsonResp(200, {});
+      }
+    });
+    await flush();
+
+    // downloadReport delays revokeObjectURL by 1000ms
+    h.exportDocxBtn.click();
+    await flush();
+    assert.strictEqual(h.revokedUrls.length, 0, "revokeObjectURL must NOT be called synchronously");
+    assert.strictEqual(h.timeouts.length, 1);
+    assert.strictEqual(h.timeouts[0].ms, 1000);
+    h.timeouts[0].fn();
+    assert.strictEqual(h.revokedUrls.length, 1);
+
+    // Enable auto-refresh
+    h.byId["flt-autorefresh"].checked = true;
+    h.byId["flt-autorefresh"].dispatchEvent("change");
+    assert.strictEqual(h.intervals.size, 1);
+    const tick = Array.from(h.intervals.values())[0].fn;
+
+    // 1) Non-Audit tab -> tick paused
+    statsCallCount = 0;
+    tick();
+    await flush();
+    assert.strictEqual(statsCallCount, 0, "Auto-refresh must pause outside Audit tab");
+
+    // Switch to Audit tab
+    h.tabButtons.audit.click();
+    await flush();
+    assert.strictEqual(statsCallCount, 1);
+
+    // 2) document.hidden === true -> tick paused
+    statsCallCount = 0;
+    h.document.hidden = true;
+    h.document.visibilityState = "hidden";
+    tick();
+    await flush();
+    assert.strictEqual(statsCallCount, 0, "Auto-refresh must pause when document is hidden");
+    h.document.hidden = false;
+    h.document.visibilityState = "visible";
+
+    // 3) In-flight audit request -> tick paused
+    statsMode = "hang";
+    statsCallCount = 0;
+    h.byId["btn-audit-refresh"].click();
+    assert.strictEqual(statsCallCount, 1);
+    tick();
+    assert.strictEqual(
+      statsCallCount,
+      1,
+      "Auto-refresh must pause while audit request is in-flight"
+    );
+    pendingStats.resolve(jsonResp(200, makeStatsPayload()));
+    await flush();
+
+    // 4) 401 pauses auto-refresh until key is saved
+    statsMode = "401";
+    statsCallCount = 0;
+    tick();
+    await flush();
+    assert.strictEqual(statsCallCount, 1);
+    tick();
+    tick();
+    await flush();
+    assert.strictEqual(statsCallCount, 1, "Auto-refresh must stop spamming after 401");
+
+    // Saving key resumes auto-refresh
+    statsMode = "ok";
+    statsCallCount = 0;
+    h.byId["api-key-input"].value = "valid-key";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(statsCallCount, 1);
+    tick();
+    await flush();
+    assert.strictEqual(statsCallCount, 2, "Auto-refresh must resume after saving key");
+  }
+
+  // --- TEST 8: Storage SecurityError in-memory fallback & Clipboard rejection caught ---
+  {
+    const h = createHarness({
+      sessionStorage: createThrowingStorage(),
+      localStorage: createThrowingStorage(),
+      clipboard: {
+        writeText() { return Promise.reject(new Error("Clipboard permission denied")); }
+      },
+      fetchHandler: async (url) => {
+        if (url === "/api/policy") return jsonResp(200, makePolicyPayload());
+        if (url === "/api/stats") return jsonResp(200, makeStatsPayload());
+        if (url.startsWith("/api/events")) return jsonResp(200, { events: [] });
+        return jsonResp(200, { presets: [] });
+      }
+    });
+    await flush();
+
+    // Theme toggle works even when localStorage throws SecurityError
+    h.byId["btn-theme-toggle"].click();
+    assert.strictEqual(h.document.documentElement.getAttribute("data-theme"), "light");
+
+    // In-memory API key fallback works even when sessionStorage throws SecurityError
+    h.fetchCalls.length = 0;
+    h.byId["api-key-input"].value = "mem-only-key";
+    h.byId["btn-api-key-save"].click();
+    await flush();
+    assert.strictEqual(h.fetchCalls[0].opts.headers["X-Pokrov-Api-Key"], "mem-only-key");
+
+    // Clipboard rejections are swallowed cleanly
+    h.byId["res-masked"].textContent = "masked-output";
+    h.byId["policy-yaml-view"].textContent = "yaml-output";
+    h.byId["btn-copy-masked"].click();
+    h.byId["btn-copy-yaml"].click();
+    await flush();
+    assert.strictEqual(unhandledRejections, 0, "Clipboard writeText rejections must be caught");
+  }
+
+  console.log("ALL_APP_JS_BEHAVIOR_TESTS_PASSED");
+}
+
+runAllTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node runtime not available")
+def test_ui_app_js_frontend_behaviors_in_node() -> None:
+    """Verify app.js frontend behaviors across all edge cases in an isolated Node VM."""
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    app_js_path = UI_STATIC_DIR / "app.js"
+    proc = subprocess.run(  # noqa: S603
+        [node_bin, "-", str(app_js_path)],
+        input=_NODE_APP_JS_HARNESS,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"Node app.js behavioral test failed (exit {proc.returncode}):\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "ALL_APP_JS_BEHAVIOR_TESTS_PASSED" in proc.stdout
