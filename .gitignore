@@ -26,3 +26,9 @@ ORCHESTRATOR_PROMPT.md
 PROJECT_PLAN.md
 REFERENCES.md
 docs/DEFENSE_GUIDE.md
+
+# BMad local tooling
+_bmad/
+_bmad-output/
+.agents/
+AGENTS.md
