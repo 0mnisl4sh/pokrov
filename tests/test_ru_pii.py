@@ -128,6 +128,187 @@ def test_snils_helper_and_phone_disambiguation() -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "заказ 11223344595",
+        "Заказ № 11223344595",
+        "номер заказа 11223344595",
+        "артикул 11223344595",
+        "SKU 11223344595",
+        "SKU-11223344595",
+        "СДЭК 11223344595",
+        "штрихкод 11223344595",
+        "трек 11223344595",
+        "трек-номер 11223344595",
+        "трекинг 11223344595",
+        "id 11223344595",
+        "ID: 11223344595",
+        "order_id=11223344595",
+        "orderId=11223344595",
+        "invoiceId=11223344595",
+        "trackingId=11223344595",
+        "накладная 11223344595",
+        "по накладной 11223344595",
+        "счёт № 11223344595",
+        "счет №11223344595",
+        "счёт\u202f№ 11223344595",
+        "счет N 11223344595",
+        "счёт-фактура 11223344595",
+        "по счёту-фактуре № 11223344595",
+        "счёта-фактуры № 11223344595",
+        "счёт на оплату № 11223344595",
+        "счёт от 01.05.2026 № 11223344595",
+        "позиция 11223344595",
+        "позиции 11223344595",
+        "инвойс 11223344595",
+        "order 11223344595",
+        "invoice 11223344595",
+        "tracking 11223344595",
+        "11223344595 (номер заказа)",
+        "страховая компания, заказ 11223344595",
+        "страховой полис, заказ 11223344595",
+        "номер страхового заказа 11223344595",
+    ],
+)
+def test_snils_bare_negative_context_suppresses_false_positives(text: str) -> None:
+    """PII-03: Bare 11-digit IDs next to order/SKU/tracking/invoice context must not fire SNILS."""
+    detector = RuPiiDetector()
+    snils_dets = [
+        d for d in detector.detect(_seg(text), text) if d.category == EntityCategory.RU_SNILS
+    ]
+    assert snils_dets == []
+
+
+def test_snils_confidence_tiers_formatted_positive_and_redos_safety() -> None:
+    """PII-03: Bare SNILS lowers confidence; formatted, positive, mixed, and policy edges work."""
+    from pokrov.core.config import CategoryRule, PokrovConfig
+    from pokrov.core.contracts import InspectionResult
+    from pokrov.detectors.ru_pii import _SNILS_NEG_RE, _SNILS_POS_RE
+    from pokrov.policy.engine import DeclarativePolicyEngine
+
+    detector = RuPiiDetector()
+
+    # Bare 11 digits without positive or negative keywords: detected with reduced confidence
+    bare_dets = [
+        d
+        for d in detector.detect(_seg("11223344595"), "11223344595")
+        if d.category == EntityCategory.RU_SNILS
+    ]
+    assert len(bare_dets) == 1
+    assert bare_dets[0].confidence == pytest.approx(0.65)
+
+    # Unrelated similar words and tokens outside the 80-char window must not suppress bare SNILS
+    far_order = "заказ " + ("x" * 90) + " 11223344595"
+    for non_neg in (
+        "Заказчик 11223344595",
+        "Лицевой счёт 11223344595",
+        "id12345 клиент 11223344595",
+        far_order,
+    ):
+        dets = [
+            d
+            for d in detector.detect(_seg(non_neg), non_neg)
+            if d.category == EntityCategory.RU_SNILS
+        ]
+        assert len(dets) == 1, f"Unexpectedly suppressed: {non_neg!r}"
+        assert dets[0].confidence == pytest.approx(0.65)
+
+    # Generic insurance phrases must not bypass phone or IPv4 guards
+    agent_text = "Страховой агент 89161234520"
+    agent_cats = {d.category for d in detector.detect(_seg(agent_text), agent_text)}
+    assert EntityCategory.RU_PHONE in agent_cats
+    assert EntityCategory.RU_SNILS not in agent_cats
+
+    portal_text = "Сервер страхового портала 192.168.100.65"
+    portal_cats = {d.category for d in detector.detect(_seg(portal_text), portal_text)}
+    assert EntityCategory.IP_ADDRESS in portal_cats
+    assert EntityCategory.RU_SNILS not in portal_cats
+
+    # Mixed-entity sentences: formatted SNILS kept, separate-clause order ID suppressed
+    for mixed in (
+        "СНИЛС 112-233-445 95, заказ 11223344595",
+        "Заказ 11223344595, СНИЛС 087-654-303 00",
+        "СНИЛС 112-233-445 95. Счёт от 01.05.2026 № 11223344595",
+    ):
+        mixed_snils = [
+            mixed[d.start : d.end]
+            for d in detector.detect(_seg(mixed), mixed)
+            if d.category == EntityCategory.RU_SNILS
+        ]
+        assert len(mixed_snils) == 1, f"Unexpected SNILS matches in {mixed!r}: {mixed_snils}"
+        assert mixed_snils[0] != "11223344595"
+
+    # Formatted SNILS stays confident even near negative words
+    for formatted in ("112-233-445 95", "заказ 112-233-445 95"):
+        fmt_dets = [
+            d
+            for d in detector.detect(_seg(formatted), formatted)
+            if d.category == EntityCategory.RU_SNILS
+        ]
+        assert len(fmt_dets) == 1
+        assert fmt_dets[0].confidence == pytest.approx(0.95)
+
+    # Positive context keeps high confidence (including official phrasing and paired negative words)
+    for pos_sample in (
+        "СНИЛС 11223344595",
+        "ПФР 11223344595",
+        "СФР 11223344595",
+        "страховой 11223344595",
+        "страховой номер 11223344595",
+        "страхового номера 11223344595",
+        "страховое свидетельство 11223344595",
+        "индивидуальный лицевой счёт № 11223344595",
+        "СНИЛС по заказу 11223344595",
+    ):
+        pos_dets = [
+            d
+            for d in detector.detect(_seg(pos_sample), pos_sample)
+            if d.category == EntityCategory.RU_SNILS
+        ]
+        assert len(pos_dets) == 1, f"Missed positive-context SNILS: {pos_sample!r}"
+        assert pos_dets[0].confidence == pytest.approx(0.99)
+
+    # Policy interaction: default balanced-152fz (0.60) enforces bare 0.65; custom 0.70 filters it
+    cfg = PokrovConfig()
+    default_engine = DeclarativePolicyEngine(cfg)
+    bare_res = InspectionResult(detections=tuple(bare_dets))
+    assert default_engine.evaluate(bare_res).action == Action.MASK_REVERSIBLE
+
+    strict_thresh_profile = cfg.get_profile("balanced-152fz").model_copy(
+        update={
+            "rules": {
+                **cfg.get_profile("balanced-152fz").rules,
+                EntityCategory.RU_SNILS: CategoryRule(
+                    action=Action.MASK_REVERSIBLE, min_confidence=0.70
+                ),
+            }
+        }
+    )
+    strict_cfg = cfg.model_copy(update={"profiles": {"balanced-152fz": strict_thresh_profile}})
+    strict_engine = DeclarativePolicyEngine(strict_cfg)
+    assert strict_engine.evaluate(bare_res).action == Action.ALLOW
+    fmt_res = InspectionResult(
+        detections=tuple(detector.detect(_seg("112-233-445 95"), "112-233-445 95"))
+    )
+    assert strict_engine.evaluate(fmt_res).action == Action.MASK_REVERSIBLE
+
+    # Linear-time ReDoS safety check directly against SNILS context regexes
+    assert _is_unsafe_regex(_SNILS_POS_RE.pattern) is False
+    assert _is_unsafe_regex(_SNILS_NEG_RE.pattern) is False
+    for pat, payload in (
+        (_SNILS_NEG_RE, "счёт" + ("а" * 30_000)),
+        (_SNILS_NEG_RE, "счёт" + (" " * 30_000)),
+        (_SNILS_NEG_RE, "счёт-фактур" + ("а" * 30_000)),
+        (_SNILS_POS_RE, "страховой" + (" " * 30_000)),
+        (_SNILS_POS_RE, "индивидуальн" + ("а" * 30_000)),
+    ):
+        t0 = time.perf_counter()
+        pat.search(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0 * _timing_scale()
+
+
+@pytest.mark.parametrize(
     ("text", "expected_valid", "expected_subtype"),
     [
         ("ИНН 7707083893", True, "org_10"),
