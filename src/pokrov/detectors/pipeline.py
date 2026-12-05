@@ -509,7 +509,47 @@ class PokrovDetectionPipeline:
             )
         )
 
-    def _resolve_profile(self, request: InspectionRequest) -> tuple[str, ProfileConfig]:
+    @property
+    def config(self) -> PokrovConfig:
+        """Return the active policy configuration."""
+        with self._lock:
+            return self._config
+
+    def set_config(self, config: PokrovConfig) -> None:
+        """Update the active policy configuration at runtime and reset profile caches."""
+        prewarmed: tuple[str, tuple[object, ...], tuple[BaseDetector, ...]] | None = None
+        if not self._custom_layer1 and self._default_l1 is not None:
+            bundle = self._default_l1
+            active_name = config.active_profile
+            if active_name in config.profiles or not config.profiles:
+                active_prof = config.get_profile(active_name if config.profiles else None)
+                pii_detector = (
+                    RuPiiDetector(
+                        custom_patterns=active_prof.custom_patterns,
+                        hmac_fn=self._hmac_fn,
+                    )
+                    if active_prof.custom_patterns
+                    else bundle.ru_pii_empty
+                )
+                prewarmed = (
+                    active_name,
+                    tuple(active_prof.custom_patterns),
+                    (pii_detector, bundle.secrets, bundle.prompt_injection),
+                )
+        with self._lock:
+            self._config = config
+            self._policy_hash_cache.clear()
+            self._layer1_by_profile.clear()
+            if prewarmed is not None:
+                p_name, patterns_key, detectors = prewarmed
+                self._layer1_by_profile[p_name] = (patterns_key, detectors)
+
+    def _resolve_profile(
+        self,
+        request: InspectionRequest,
+    ) -> tuple[str, ProfileConfig, PokrovConfig]:
+        with self._lock:
+            cfg = self._config
         fields_set = getattr(request, "model_fields_set", None)
         explicit_profile = (
             fields_set is not None
@@ -518,24 +558,30 @@ class PokrovDetectionPipeline:
         )
         if explicit_profile:
             name = request.policy_profile
-            return name, self._config.get_profile(name)
+            return name, cfg.get_profile(name), cfg
 
-        active = self._config.active_profile
-        if active in self._config.profiles:
-            return active, self._config.get_profile(active)
-        if not self._config.profiles:
-            return active or request.policy_profile, ProfileConfig()
-        if request.policy_profile in self._config.profiles:
-            return request.policy_profile, self._config.get_profile(request.policy_profile)
-        return active, self._config.get_profile(active)
+        active = cfg.active_profile
+        if active in cfg.profiles:
+            return active, cfg.get_profile(active), cfg
+        if not cfg.profiles:
+            return active or request.policy_profile, ProfileConfig(), cfg
+        if request.policy_profile in cfg.profiles:
+            return request.policy_profile, cfg.get_profile(request.policy_profile), cfg
+        return active, cfg.get_profile(active), cfg
 
-    def _get_policy_hash(self, profile_name: str, profile: ProfileConfig) -> str:
+    def _get_policy_hash(
+        self,
+        cfg: PokrovConfig,
+        profile_name: str,
+        profile: ProfileConfig,
+    ) -> str:
         with self._lock:
             cached = self._policy_hash_cache.get(profile_name)
             if cached is not None and cached[0] is profile:
                 return cached[1]
-            digest = policy_hash(self._config, profile_name)
-            self._policy_hash_cache[profile_name] = (profile, digest)
+            digest = policy_hash(cfg, profile_name)
+            if cfg is self._config:
+                self._policy_hash_cache[profile_name] = (profile, digest)
             return digest
 
     def _get_layer1_detectors(
@@ -1158,8 +1204,8 @@ class PokrovDetectionPipeline:
     def inspect(self, request: InspectionRequest) -> InspectionResult:
         """Inspect a single text or multi-turn message list across Pokrov detection layers."""
         started = self._time_fn()
-        profile_name, profile = self._resolve_profile(request)
-        p_hash = self._get_policy_hash(profile_name, profile)
+        profile_name, profile, cfg = self._resolve_profile(request)
+        p_hash = self._get_policy_hash(cfg, profile_name, profile)
 
         run_ner = profile.enable_ner if request.enable_ner is None else request.enable_ner
         run_ml = profile.enable_ml if request.enable_ml is None else request.enable_ml
