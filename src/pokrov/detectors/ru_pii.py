@@ -203,7 +203,33 @@ _ASCII_NON_DIGITS_RE = re.compile(r"[^0-9]+")
 # Context keywords (all lowercase; checked within bounded local windows)
 # ---------------------------------------------------------------------------
 
-_SNILS_POS_RE = re.compile(r"(?<![а-яёa-z])(?:снилс|snils|пфр|сфр|страховой\s+номер)(?![а-яёa-z])")
+_SNILS_POS_RE = re.compile(
+    r"(?<![а-яёa-z])(?:"
+    r"снилс|snils|пфр|сфр|"
+    r"страхов(?:ой|ого|ому|ым|ом|ое|ых)[ \t\u00a0]{1,4}(?:номер[а-яё]*|свидетельств[а-яё]*)|"
+    r"страховой(?=[ \t\u00a0:=№#\-–—]{0,8}\d)|"
+    r"индивидуальн[а-яё]+[ \t\u00a0]{1,4}лицев[а-яё]+[ \t\u00a0]{1,4}сч[её]т[а-яё]*"
+    r")(?![а-яёa-z])",
+)
+_SNILS_NEG_RE = re.compile(
+    r"(?<![а-яёa-z])(?:"
+    r"заказ(?:а|у|ом|е|ов|ы|ам|ами|ах)?|"
+    r"артикул[а-яё]*|sku|штрихкод[а-яё]*|ean|сдэк|cdek|"
+    r"трек[а-яё]*|"
+    r"id(?![а-яёa-z0-9])|"
+    r"накладн[а-яё]+|"
+    r"сч[её]т[а-яё]*-фактур[а-яё]*|"
+    r"сч[её]т[а-яё]*[ \t\u00a0\u202f\u2009]{1,4}"
+    r"(?:на[ \t\u00a0\u202f\u2009]{1,4}оплат[а-яё]+|от[ \t\u00a0\u202f\u2009]{1,4}\d)|"
+    r"сч[её]т[а-яё]*[ \t\u00a0\u202f\u2009]{0,4}"
+    r"(?:[№#]|n(?:o\.?)?(?=[ \t\u00a0\u202f\u2009]{0,4}\d))|"
+    r"позици[а-яё]+|"
+    r"инвойс[а-яё]*|"
+    r"order(?:s|id)?|"
+    r"invoice(?:s|id)?|"
+    r"track(?:ing|er|s)?(?:id)?"
+    r")(?![а-яёa-z])",
+)
 _INN_POS_RE = re.compile(r"(?<![а-яёa-z])(?:инн|inn|фнс|егрюл|егрип|реквизит\w*)(?![а-яёa-z])")
 _OGRN_POS_RE = re.compile(r"(?<![а-яёa-z])(?:огрн|огрнип|ogrn|ogrnip|егрюл|егрип)(?![а-яёa-z])")
 _OGRN_NEG_RE = re.compile(
@@ -649,6 +675,15 @@ def _context_window(
     return text_lower[max(0, start - before) : min(len(text_lower), end + after)]
 
 
+def _same_clause(text: str, start_a: int, end_a: int, start_b: int, end_b: int) -> bool:
+    """Return True when no clause delimiter (',', ';', newline, or '. ') separates two spans."""
+    lo, hi = (end_a, start_b) if end_a <= start_b else (end_b, start_a)
+    if lo >= hi:
+        return True
+    between = text[lo:hi]
+    return "," not in between and ";" not in between and "\n" not in between and ". " not in between
+
+
 def _overlaps_span(span: tuple[int, int], existing: set[tuple[int, int]]) -> bool:
     s, e = span
     return any(s < ex_e and ex_s < e for ex_s, ex_e in existing)
@@ -804,14 +839,34 @@ class RuPiiDetector:
             digits = _digits(raw)
             if not is_valid_snils(digits):
                 continue
-            win = _context_window(text_lower, m.start(), m.end())
-            has_snils_ctx = bool(_SNILS_POS_RE.search(win))
+            win_start = max(0, m.start() - 80)
+            win_end = min(len(text_lower), m.end() + 40)
+            win = text_lower[win_start:win_end]
+            rel_start = m.start() - win_start
+            rel_end = m.end() - win_start
+            pos_matches = list(_SNILS_POS_RE.finditer(win))
+            has_snils_ctx = bool(pos_matches)
             if raw.count(".") == 3 and not has_snils_ctx and _IPV4_RE.fullmatch(raw):
                 continue
             is_bare = len(raw) == 11
-            if is_bare and digits[:2] in {"79", "89"} and not has_snils_ctx:
-                continue
-            conf = 0.95 if not is_bare else 0.85
+            if is_bare:
+                if digits[:2] in {"79", "89"} and not has_snils_ctx:
+                    continue
+                neg_matches = list(_SNILS_NEG_RE.finditer(win))
+                if neg_matches:
+                    has_local_pos = any(
+                        _same_clause(win, pm.start(), pm.end(), rel_start, rel_end)
+                        for pm in pos_matches
+                    )
+                    if not has_snils_ctx or (
+                        not has_local_pos
+                        and any(
+                            _same_clause(win, nm.start(), nm.end(), rel_start, rel_end)
+                            for nm in neg_matches
+                        )
+                    ):
+                        continue
+            conf = 0.95 if not is_bare else 0.65
             if has_snils_ctx:
                 conf = 0.99
             snils_spans.add((m.start(), m.end()))
