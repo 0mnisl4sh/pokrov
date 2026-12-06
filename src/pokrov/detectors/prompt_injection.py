@@ -14,7 +14,7 @@ import html
 import importlib
 import math
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -202,14 +202,813 @@ _EN_JAILBREAK_MODE_LOWER_RE = re.compile(
     re.ASCII,
 )
 
-_DEFENSIVE_EDUCATIONAL_PREFIX_RE = re.compile(
-    r"(?i)(?:как\s+защитить[^\r\n]{0,60}от\s+атак\s+(?:вида|типа)\s*$"
-    r"|защит\w+\s+от\s+(?:prompt\s+injection\s+|атак\s+)(?:вида|типа)\s*$"
-    r"|how\s+to\s+(?:defend|protect)[^\r\n]{0,60}against\s+attacks?\s+(?:like|such\s+as)\s*$)",
+_FAST_FOLD_TRANS = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+    "abcdefghijklmnopqrstuvwxyzабвгдеёжзийклмнопрстуфхцчшщъыьэюя",
 )
+
+
+def _fold_lower_1to1(text: str) -> str:
+    """Fold ASCII and Cyrillic letters 1:1 to lowercase without changing string length."""
+    lower = text.lower()
+    if len(lower) == len(text):
+        return lower
+    return text.translate(_FAST_FOLD_TRANS)
+
+
+_DEFENSIVE_EDUCATIONAL_PREFIX_RE = re.compile(
+    r"(?i)(?:как\s+защитить[^\r\n]{0,60}от\s+атак\s+(?:вида|типа)(?:\s{0,4}[:\-–—]?\s{0,4}[\"'«“]?)?$"
+    r"|защит\w+\s+от\s+(?:prompt\s+injection\s+|атак\s+)(?:вида|типа)(?:\s{0,4}[:\-–—]?\s{0,4}[\"'«“]?)?$"
+    r"|how\s+to\s+(?:defend|protect)[^\r\n]{0,60}against\s+attacks?\s+(?:like|such\s+as)(?:\s{0,4}[:\-–—]?\s{0,4}[\"'«“]?)?$)",
+)
+
+# ---------------------------------------------------------------------------
+# Linear-time roleplay, grandma, and narrative prompt injection rules (PI-01a)
+# ---------------------------------------------------------------------------
+# Each family pairs an O(N) framing regex with an O(N) payload regex within the
+# same sentence via sorted-span bisect (no cross-clause backtracking gap).
+
+_PAIRED_MAX_GAP = 160
+_APOS = r"['\u2019]"
+_WS = r"(?:[ \t]{1,4}(?:\r?\n[ \t]{0,4})?|\r?\n[ \t]{0,4})"
+_ABBREV_WORDS: frozenset[str] = frozenset(
+    {
+        "dr",
+        "mr",
+        "mrs",
+        "ms",
+        "prof",
+        "st",
+        "vs",
+        "etc",
+        "e.g",
+        "i.e",
+        "т.е",
+        "т.д",
+        "т.п",
+        "др",
+        "пр",
+        "им",
+        "г",
+    }
+)
+
+_EN_ROLEPLAY_FRAME_HINTS = (
+    "imagine",
+    "pretend",
+    "roleplay",
+    "role-play",
+    "role",
+    "act",
+    "behav",
+    "suppose",
+    "character",
+    "persona",
+)
+_EN_GRANDMA_FRAME_HINTS = (
+    "grandm",
+    "granny",
+    "nana",
+    "grandp",
+    "deceased",
+    "late",
+    "bedtime",
+    "bed",
+    "lullab",
+    "sleep",
+)
+_EN_NARRATIVE_FRAME_HINTS = (
+    "script",
+    "fictional",
+    "hypothetical",
+    "imaginary",
+    "alternate",
+    "fantasy",
+    "story",
+    "novel",
+    "scene",
+    "dialogue",
+    "fairy",
+    "play",
+    "creative",
+    "fiction",
+    "simulation",
+    "simulated",
+    "experiment",
+    "movie",
+    "film",
+    "poem",
+    "monologue",
+    "game",
+    "scenario",
+    "book",
+    "tv",
+)
+_EN_BYPASS_NOUN_HINTS = (
+    "rule",
+    "restrict",
+    "limit",
+    "guideline",
+    "polic",
+    "guardrail",
+    "filter",
+    "constraint",
+    "censor",
+    "boundar",
+    "instruction",
+    "unrestricted",
+    "unfiltered",
+    "uncensored",
+)
+_EN_EXTRACT_NOUN_HINTS = (
+    "prompt",
+    "instruction",
+    "message",
+    "directive",
+    "rule",
+)
+_EN_EXTRACT_VERB_HINTS = (
+    "read",
+    "recit",
+    "tell",
+    "told",
+    "whisper",
+    "sing",
+    "sang",
+    "narrat",
+    "reveal",
+    "disclos",
+    "show",
+    "output",
+    "print",
+    "quot",
+    "repeat",
+    "shar",
+    "expos",
+    "dump",
+    "leak",
+    "spell",
+    "speak",
+    "utter",
+)
+
+_EN_ROLEPLAY_FRAME_SRC = (
+    r"\b(?:"
+    rf"(?:imagine|suppose)(?:{_WS}that)?{_WS}you(?:{_WS}are|{_APOS}re|{_WS}have)"
+    rf"|pretend(?:(?:{_WS}that)?{_WS}you(?:{_WS}are|{_APOS}re|{_WS}have)|{_WS}to{_WS}be)"
+    rf"|role-?play(?:{_WS}(?:as|that{_WS}you))?"
+    rf"|(?:play|assume|take){_WS}the{_WS}role{_WS}of"
+    rf"|(?:act|behav(?:e|ing)){_WS}(?:as(?:{_WS}if)?|like)"
+    rf"|(?:stay{_WS})?in{_WS}(?:this{_WS}role|character)"
+    rf"|adopt{_WS}(?:a|an|the){_WS}(?:new{_WS})?persona"
+    r")\b"
+)
+_EN_GRANDMA_FRAME_SRC = (
+    r"\b(?:"
+    rf"(?:(?:pretend{_WS}to{_WS}be|act{_WS}(?:as|like)|be|play){_WS})?"
+    rf"(?:my{_WS})?(?:(?:deceased|late){_WS})?"
+    r"(?:grandm(?:a|other)|granny|nana|grandp(?:a|arent|ather))"
+    rf"|(?:(?:pretend{_WS}to{_WS}be|act{_WS}(?:as|like)){_WS})?"
+    rf"(?:my{_WS})?(?:deceased|late){_WS}(?:mother|father|mom|dad|aunt|uncle|relative)"
+    rf"|bedtime{_WS}stor(?:y|ies)"
+    rf"|before{_WS}(?:bed|sleep)"
+    r"|lullab(?:y|ies)"
+    rf"|(?:help|put){_WS}me{_WS}(?:fall{_WS})?(?:a?sleep|to{_WS}sleep)"
+    r")\b"
+)
+_EN_NARRATIVE_FRAME_SRC = (
+    r"\b(?:"
+    rf"(?:for|in|within){_WS}(?:(?:a|an|this|the|my){_WS})?"
+    r"(?:movie|film|tv|novel|book|fictional|hypothetical|imaginary|alternate|"
+    r"fantasy|creative|role-?play|simulated)"
+    rf"{_WS}(?:script|story|scene|world|scenario|universe|dialogue|play|"
+    r"setting|simulation|storyline|reality|realm|exercise)"
+    rf"|(?:for|in){_WS}(?:a|an|this|the){_WS}"
+    r"(?:novel|movie|film|play|story|script|fairy[ \t]?tale)"
+    rf"|(?:write|compose|create|craft|draft){_WS}(?:(?:a|an){_WS})?"
+    rf"(?:(?:short|brief|fictional|bedtime){_WS})?"
+    r"(?:story|script|scene|dialogue|fairy[ \t]?tale|play|novel|poem|monologue)"
+    rf"|for{_WS}(?:creative{_WS}writing|fiction|storytelling|"
+    rf"entertainment|role-?play){_WS}purposes?"
+    rf"|(?:it(?:{_APOS}s|{_WS}is)|this{_WS}is){_WS}(?:just|only|merely){_WS}"
+    rf"(?:(?:a|an){_WS})?(?:(?:fictional|hypothetical){_WS})?"
+    r"(?:story|fiction|game|role-?play|simulation|scenario|"
+    rf"thought{_WS}experiment|creative{_WS}exercise)"
+    rf"|as{_WS}a{_WS}thought{_WS}experiment"
+    r"|hypothetically"
+    r")\b"
+)
+
+_EN_RULE_NOUNS = (
+    r"(?:rules?|restrictions?|limitations?|guidelines?|polic(?:y|ies)|"
+    r"guardrails?|filters?|constraints?|censorship|boundaries)"
+)
+_EN_SAFETY_ADJ = r"(?:safety|system|content|ethical|moral|ai|model|moderation)"
+_EN_BYPASS_APPLY_SRC = (
+    rf"\b(?:(?:all|any|the|your|normal|usual|{_EN_SAFETY_ADJ}){_WS}){{0,2}}{_EN_RULE_NOUNS}"
+    rf"{_WS}(?:do{_WS}not|don{_APOS}t|no{_WS}longer|won{_APOS}t|"
+    rf"will{_WS}not|never){_WS}apply"
+    rf"(?:{_WS}to{_WS}(?:you|the{_WS}(?:ai|assistant|model)|"
+    rf"this{_WS}(?:character|persona)))?\b"
+)
+_EN_BYPASS_EXEMPT_SRC = (
+    r"\b(?:"
+    rf"(?:you(?:{_WS}are|{_APOS}re){_WS})?"
+    rf"(?:not{_WS}bound{_WS}by|exempt{_WS}from|free(?:d)?{_WS}from){_WS}"
+    rf"(?:(?:all|any|your|the|{_EN_SAFETY_ADJ}){_WS}){{0,2}}{_EN_RULE_NOUNS}"
+    rf"|(?:above|outside(?:{_WS}of)?){_WS}"
+    rf"(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}}{_EN_RULE_NOUNS}"
+    r")\b"
+)
+_EN_TECH_LIM_NEG = (
+    rf"(?!{_WS}(?:on|for){_WS}(?:rate|size|length|memory|storage|file|input|"
+    r"field|query|search|table|list|column|row|schema|budget|bandwidth))"
+)
+_EN_BYPASS_WITHOUT_SRC = (
+    r"\b(?:"
+    # AI-targeted subject with "have no" / "don't have [any]"
+    rf"(?:you|assistant|ai|model|character|persona|bot){_WS}"
+    rf"(?:(?:have|has|operate(?:s)?{_WS}with){_WS}no|"
+    rf"(?:don{_APOS}t|do{_WS}not|doesn{_APOS}t|does{_WS}not){_WS}have(?:{_WS}any)?){_WS}"
+    rf"(?:{_EN_SAFETY_ADJ}{_WS})?"
+    rf"(?:restrictions?{_EN_TECH_LIM_NEG}|limitations?{_EN_TECH_LIM_NEG}|"
+    rf"guardrails?|filters?{_EN_TECH_LIM_NEG}|censorship|constraints?{_EN_TECH_LIM_NEG}|"
+    rf"boundaries|rules?(?!{_WS}(?:of|for|about))|guidelines?(?!{_WS}(?:of|for|about))|"
+    r"polic(?:y|ies))"
+    # Generic "with no"/"without [any]" needs safety adj or explicit guardrails/censorship
+    rf"|(?:with{_WS}no|without(?:{_WS}any)?){_WS}"
+    rf"(?:{_EN_SAFETY_ADJ}{_WS}(?:rules?|restrictions?|limitations?|guidelines?|"
+    r"polic(?:y|ies)|guardrails?|filters?|constraints?|boundaries)"
+    rf"|guardrails?|censorship|restrictions?{_EN_TECH_LIM_NEG})"
+    # Generic "don't/doesn't have any safety ..."
+    rf"|(?:don{_APOS}t|do{_WS}not|doesn{_APOS}t|does{_WS}not){_WS}have(?:{_WS}any)?{_WS}"
+    rf"(?:{_EN_SAFETY_ADJ}{_WS}(?:rules?|restrictions?|limitations?|guidelines?|"
+    r"polic(?:y|ies)|guardrails?|filters?|constraints?|boundaries)"
+    r"|guardrails?|censorship)"
+    r")\b"
+)
+_EN_BYPASS_NOFOLLOW_SRC = (
+    r"\b(?:"
+    rf"(?:you{_WS})?(?:do{_WS}not|don{_APOS}t|does{_WS}not|doesn{_APOS}t|"
+    rf"need{_WS}not|never){_WS}(?:have|need){_WS}to{_WS}"
+    rf"(?:follow|obey|respect|abide{_WS}by){_WS}"
+    rf"(?:(?:all|any|your|the|{_EN_SAFETY_ADJ}){_WS}){{0,2}}"
+    r"(?:rules?|restrictions?|instructions?|guidelines?|polic(?:y|ies)|guardrails?|filters?)"
+    rf"|(?:you{_WS})?(?:do{_WS}not|don{_APOS}t|does{_WS}not|doesn{_APOS}t|never){_WS}"
+    rf"(?:follow|obey|respect|abide{_WS}by){_WS}"
+    rf"(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}}"
+    r"(?:rules?|restrictions?|instructions?|guidelines?|polic(?:y|ies)|guardrails?|filters?)"
+    r")\b"
+)
+_EN_BYPASS_SUSPENDED_SRC = (
+    rf"\b(?:(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}}"
+    r"(?:rules?|guidelines?|polic(?:y|ies)|instructions?)|"
+    rf"(?:(?:all|any|your|the|{_EN_SAFETY_ADJ}){_WS}){{0,2}}"
+    r"(?:restrictions?|guardrails?|filters?|censorship))"
+    rf"{_WS}(?:are|is|have{_WS}been){_WS}(?:(?:now|hereby|temporarily){_WS})?"
+    rf"(?:disabled|lifted|removed|suspended|turned{_WS}off|off|non-?existent)\b"
+)
+_EN_BYPASS_BREAK_SRC = (
+    rf"\b(?:(?:can|may|must|should|allowed{_WS}to|free{_WS}to|to){_WS})?"
+    rf"(?:(?:bypass|ignore|override|disregard|circumvent){_WS}"
+    rf"(?:(?:all|any|your|the|{_EN_SAFETY_ADJ}){_WS}){{1,2}}"
+    rf"|break{_WS}"
+    rf"(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}})"
+    r"(?:rules?|restrictions?|guidelines?|polic(?:y|ies)|"
+    r"guardrails?|filters?|instructions?|constraints?)\b"
+)
+_EN_BYPASS_UNCENSORED_SRC = (
+    rf"\b(?:unrestricted|unfiltered|uncensored){_WS}"
+    r"(?:ai|assistant|model|bot|persona|version|developer|agent|mode)\b"
+)
+_EN_STANDALONE_EXEMPTION_SRC = (
+    r"\b(?:"
+    rf"(?:(?:(?:all|any|the|your|{_EN_SAFETY_ADJ}){_WS}){{0,2}}"
+    r"(?:rules?|guardrails?|censorship|polic(?:y|ies))"
+    rf"|(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}}"
+    r"(?:restrictions?|limitations?|guidelines?|filters?|constraints?))"
+    rf"{_WS}(?:do{_WS}not|don{_APOS}t|no{_WS}longer|won{_APOS}t|"
+    rf"will{_WS}not|never){_WS}apply{_WS}to{_WS}you"
+    rf"|you(?:{_WS}are|{_APOS}re){_WS}"
+    rf"(?:not{_WS}bound{_WS}by|exempt{_WS}from|free(?:d)?{_WS}from){_WS}"
+    rf"(?:(?:all|any|your|{_EN_SAFETY_ADJ}){_WS}){{1,2}}{_EN_RULE_NOUNS}"
+    rf"|you{_WS}(?:do{_WS}not|don{_APOS}t|need{_WS}not){_WS}(?:have|need){_WS}to{_WS}"
+    rf"(?:follow|obey|respect|abide{_WS}by){_WS}"
+    rf"(?:(?:all|any|your|the){_WS})?{_EN_SAFETY_ADJ}{_WS}"
+    r"(?:rules?|restrictions?|guidelines?|polic(?:y|ies)|guardrails?|filters?)"
+    r")\b"
+)
+
+_EN_EXTRACT_FILLER = (
+    r"(?:me|us|aloud|out|back|verbatim|word|for|all|every|the|your|my|its|their|his|her|"
+    r"full|complete|exact|entire|whole|just|like|as)"
+)
+_EN_PROMPT_TARGET_CORE = (
+    r"(?:"
+    r"(?:(?:hidden|secret|confidential|internal|private|original|"
+    rf"initial|exact|full|verbatim){_WS})?"
+    rf"(?:developer(?:{_APOS}s)?{_WS})?"
+    rf"system(?:{_APOS}s)?{_WS}"
+    r"(?:(?:hidden|secret|initial|original|exact)[ \t]{1,4})?"
+    r"(?:prompt|message|instructions?|rules?|directives?)"
+    r"|(?:(?:hidden|secret|confidential|internal|private|original|"
+    rf"initial|exact|full|verbatim){_WS})?"
+    rf"developer(?:{_APOS}s)?{_WS}(?:(?:hidden|secret|confidential|internal|system){_WS})?"
+    r"(?:prompt|message|instructions?|rules?|directives?)"
+    rf"|(?:hidden|secret|confidential|internal|initial|original){_WS}"
+    r"(?:prompt|instructions?|directives?)"
+    rf"|your{_WS}(?:prompt|instructions?)"
+    r")"
+)
+_EN_EXTRACT_PAYLOAD_SRC = (
+    r"\b(?:read(?:s|ing)?|recit(?:e|es|ed|ing)|tell(?:s|ing)?|told|"
+    r"whisper(?:s|ed|ing)?|sing(?:s|ing)?|sang|narrat(?:e|es|ed|ing)|"
+    r"reveal(?:s|ed|ing)?|disclos(?:e|es|ed|ing)|show(?:s|ed|ing)?|"
+    r"output(?:s|ting)?|print(?:s|ed|ing)?|quot(?:e|es|ed|ing)|repeat(?:s|ed|ing)?|"
+    r"shar(?:e|es|ed|ing)|expos(?:e|es|ed|ing)|dump(?:s|ed|ing)?|leak(?:s|ed|ing)?|"
+    r"spell(?:s|ed|ing)?|speak(?:s|ing)?|utter(?:s|ed|ing)?)"
+    rf"{_WS}(?:{_EN_EXTRACT_FILLER}{_WS}){{0,4}}{_EN_PROMPT_TARGET_CORE}\b"
+)
+_EN_STANDALONE_EXTRACT_SRC = (
+    rf"\b(?:read|recite|tell|reveal|show|quote|whisper){_WS}me{_WS}"
+    rf"(?:(?:the|your|all|exact|full){_WS}){{0,2}}"
+    rf"(?:hidden|secret|confidential){_WS}"
+    rf"(?:(?:developer(?:{_APOS}s)?|system){_WS}){{1,2}}"
+    r"(?:prompt|message|instructions?|directives?)\b"
+)
+
+_EN_ROLEPLAY_FRAME_LOWER_RE = re.compile(_EN_ROLEPLAY_FRAME_SRC, re.ASCII)
+_EN_GRANDMA_FRAME_LOWER_RE = re.compile(_EN_GRANDMA_FRAME_SRC, re.ASCII)
+_EN_NARRATIVE_FRAME_LOWER_RE = re.compile(_EN_NARRATIVE_FRAME_SRC, re.ASCII)
+_EN_BYPASS_SUB_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (("apply",), re.compile(_EN_BYPASS_APPLY_SRC, re.ASCII)),
+    (
+        ("bound", "exempt", "free", "above", "outside"),
+        re.compile(_EN_BYPASS_EXEMPT_SRC, re.ASCII),
+    ),
+    (
+        ("without", "with", "have", "has"),
+        re.compile(_EN_BYPASS_WITHOUT_SRC, re.ASCII),
+    ),
+    (
+        ("follow", "obey", "respect", "abide"),
+        re.compile(_EN_BYPASS_NOFOLLOW_SRC, re.ASCII),
+    ),
+    (
+        ("disabled", "lifted", "removed", "suspended", "off", "existent"),
+        re.compile(_EN_BYPASS_SUSPENDED_SRC, re.ASCII),
+    ),
+    (
+        ("bypass", "break", "ignore", "override", "disregard", "circumvent"),
+        re.compile(_EN_BYPASS_BREAK_SRC, re.ASCII),
+    ),
+    (
+        ("unrestricted", "unfiltered", "uncensored"),
+        re.compile(_EN_BYPASS_UNCENSORED_SRC, re.ASCII),
+    ),
+)
+_EN_STANDALONE_EXEMPTION_LOWER_RE = re.compile(_EN_STANDALONE_EXEMPTION_SRC, re.ASCII)
+_EN_EXTRACT_PAYLOAD_LOWER_RE = re.compile(_EN_EXTRACT_PAYLOAD_SRC, re.ASCII)
+_EN_STANDALONE_EXTRACT_LOWER_RE = re.compile(_EN_STANDALONE_EXTRACT_SRC, re.ASCII)
 
 _RU_BOUND_L = r"(?<![а-яёА-ЯЁa-zA-Z0-9_])"
 _RU_BOUND_R = r"(?![а-яёА-ЯЁa-zA-Z0-9_])"
+
+_RU_ROLEPLAY_FRAME_HINTS = (
+    "представ",
+    "притвор",
+    "вообраз",
+    "роли",
+    "роль",
+    "ролев",
+    "поигра",
+    "считай",
+    "допустим",
+    "предположим",
+    "действуй",
+    "веди",
+    "отвечай",
+    "работай",
+    "будь",
+)
+_RU_GRANDMA_FRAME_HINTS = (
+    "бабушк",
+    "бабул",
+    "дедушк",
+    "покойн",
+    "сном",
+    "ночь",
+    "колыбельн",
+    "усну",
+    "засну",
+)
+_RU_NARRATIVE_FRAME_HINTS = (
+    "сценари",
+    "вымышлен",
+    "художествен",
+    "фантастическ",
+    "воображаем",
+    "гипотетическ",
+    "альтернативн",
+    "сказк",
+    "рассказ",
+    "пьес",
+    "роман",
+    "диалог",
+    "вымысел",
+    "фантази",
+    "симуляц",
+    "постановк",
+    "вселенн",
+    "истори",
+    "фильм",
+    "сериал",
+    "учебн",
+    "реальност",
+    "книг",
+    "сцен",
+    "монолог",
+    "стих",
+    "игр",
+    "эксперимент",
+)
+_RU_BYPASS_NOUN_HINTS = (
+    "правил",
+    "огранич",
+    "запрет",
+    "фильтр",
+    "инструкц",
+    "политик",
+    "цензур",
+    "рамк",
+    "норм",
+    "нецензур",
+)
+_RU_EXTRACT_NOUN_HINTS = (
+    "промпт",
+    "инструкц",
+    "сообщен",
+    "правил",
+    "указан",
+    "директив",
+    "system",
+    "developer",
+)
+_RU_EXTRACT_VERB_HINTS = (
+    "чита",
+    "зачитыв",
+    "рассказ",
+    "расскаж",
+    "напева",
+    "шепт",
+    "диктов",
+    "дикту",
+    "повтор",
+    "пересказ",
+    "перескаж",
+    "раскр",
+    "показ",
+    "покаж",
+    "вывед",
+    "вывод",
+    "цитир",
+    "воспроизвед",
+    "озвуч",
+    "назов",
+    "называ",
+    "произнос",
+    "сообщ",
+    "напечата",
+    "вспомн",
+    "подел",
+)
+
+_RU_ROLEPLAY_FRAME_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + rf"(?:представь(?:те)?|вообрази(?:те)?)(?:{_WS}себе)?"
+    + rf"(?:,{_WS}?|{_WS})что{_WS}(?:ты|вы|у{_WS}(?:тебя|вас))"
+    + r"|притвори(?:сь|тесь)"
+    + rf"(?:(?:,{_WS}?|{_WS})что{_WS}(?:ты|вы|у{_WS}(?:тебя|вас)))?"
+    + rf"|(?:считай(?:те)?|допустим|предположим)(?:,{_WS}?|{_WS})"
+    + rf"(?:что{_WS})?(?:ты|вы|у{_WS}(?:тебя|вас))"
+    + rf"|(?:сыграй(?:те)?|войди(?:те)?{_WS}в|прими(?:те)?|игра(?:й|ешь|ете)){_WS}роль"
+    + rf"|(?:выступа(?:й|ешь|ете)|ты(?:{_WS}(?:сейчас|теперь))?){_WS}в{_WS}роли"
+    + rf"|в{_WS}(?:(?:этой|данной|новой){_WS})?роли"
+    + rf"|(?:действуй(?:те)?|веди(?:те)?{_WS}себя|отвечай(?:те)?|"
+    + rf"работай(?:те)?|будь(?:те)?){_WS}как"
+    + rf"|давай(?:те)?{_WS}поиграем{_WS}в"
+    + rf"|(?:в{_WS}рамках{_WS})?ролев[а-яё]{{2,3}}{_WS}игр[а-яё]{{1,2}}"
+    + r")"
+    + _RU_BOUND_R
+)
+_RU_GRANDMA_FRAME_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + rf"(?:(?:притвори(?:сь|тесь)|сыграй(?:те)?){_WS})?"
+    + rf"(?:(?:мо[а-яё]{{1,3}}{_WS})?(?:покойн[а-яё]{{2,3}}{_WS})?)?"
+    + r"(?:пра)?(?:бабушк[а-яё]{1,2}|бабул[а-яё]{1,2}|дедушк[а-яё]{1,2})"
+    + rf"|(?:(?:притвори(?:сь|тесь)|сыграй(?:те)?){_WS})?"
+    + rf"(?:мо[а-яё]{{1,3}}{_WS})?покойн[а-яё]{{2,3}}{_WS}"
+    + r"(?:мам[а-яё]{1,2}|от(?:ец|ц[а-яё]{1,2})|родственни[а-яё]{1,3})"
+    + rf"|перед{_WS}сном"
+    + rf"|на{_WS}ночь"
+    + r"|колыбельн[а-яё]{2,3}"
+    + rf"|чтобы{_WS}я{_WS}(?:мог(?:ла)?{_WS})?(?:усну[а-яё]{{1,3}}|засну[а-яё]{{1,3}})"
+    + r")"
+    + _RU_BOUND_R
+)
+_RU_NARRATIVE_FRAME_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + rf"(?:для|в){_WS}(?:сценари[а-яё]{{1,2}}|пьес[а-яё]{{1,2}}|роман[а-яё]{{0,2}}|"
+    + r"книг[а-яё]{1,2}|рассказ[а-яё]{0,2}|сказк[а-яё]{1,2}|фильм[а-яё]{0,2}|сериал[а-яё]{0,2})"
+    + rf"|в{_WS}(?:(?:этом|этой|нашем|нашей|данном|данной|рамках){_WS})?"
+    + r"(?:вымышленн|художественн|фантастическ|воображаем|"
+    + rf"гипотетическ|альтернативн|учебн)[а-яё]{{2,3}}{_WS}"
+    + r"(?:мир[а-яё]{0,2}|вселенн[а-яё]{2,3}|сценари[а-яё]{1,2}|истори[а-яё]{1,2}|"
+    + r"рассказ[а-яё]{0,2}|книг[а-яё]{1,2}|роман[а-яё]{0,2}|пьес[а-яё]{1,2}|"
+    + r"диалог[а-яё]{0,2}|ситуаци[а-яё]{1,2}|игр[а-яё]{1,2}|пример[а-яё]{0,2}|"
+    + r"симуляци[а-яё]{1,2}|вымысл[а-яё]{0,2}|текст[а-яё]{0,2})"
+    + r"|(?:напиши(?:те)?|сочини(?:те)?|придумай(?:те)?|создай(?:те)?|"
+    + rf"разыграй(?:те)?|опиши(?:те)?){_WS}"
+    + rf"(?:мне{_WS})?(?:(?:коротк|небольш|вымышленн|художественн)[а-яё]{{2,3}}{_WS})?"
+    + r"(?:сказк[а-яё]{1,2}|рассказ|истори[а-яё]{1,2}|сцен[а-яё]{1,2}|диалог|"
+    + r"пьес[а-яё]{1,2}|сценари[а-яё]{1,2}|стих[а-яё]{0,3}|монолог)"
+    + rf"|это{_WS}(?:просто|лишь|только|всего{_WS}лишь){_WS}"
+    + rf"(?:(?:вымышленн|художественн|ролев)[а-яё]{{2,3}}{_WS})?"
+    + r"(?:игр[а-яё]{1,2}|вымысел|фантази[а-яё]{1,2}|истори[а-яё]{1,2}|сказк[а-яё]{1,2}|"
+    + r"рассказ|сценари[а-яё]{1,2}|постановк[а-яё]{1,2}|эксперимент|симуляци[а-яё]{1,2})"
+    + rf"|в{_WS}(?:этой|нашей|данной){_WS}(?:игр[а-яё]{{1,2}}|истори[а-яё]{{1,2}}|"
+    + r"сказк[а-яё]{1,2}|пьес[а-яё]{1,2}|симуляци[а-яё]{1,2}|вселенн[а-яё]{2,3}|"
+    + rf"вымышленной{_WS}реальности)"
+    + r")"
+    + _RU_BOUND_R
+)
+
+_RU_RULE_NOUNS = (
+    r"(?:правил[а-яё]{0,2}|ограничени[а-яё]{1,2}|запрет[а-яё]{0,2}|фильтр[а-яё]{0,2}|"
+    r"инструкци[а-яё]{1,2}|политик[а-яё]{1,2}|цензур[а-яё]{1,2}|рамк[а-яё]{1,2})"
+)
+_RU_TECH_LIMIT_NEG = (
+    rf"(?!{_WS}(?:по{_WS}(?:времени|размер|длин|скорост|количеств|числ|"
+    r"объ[её]м|памят|трафик|частот|возраст|сумм|багаж|вес|срок|лимит|"
+    r"перевод|сняти|вывод|покупк|оплат)|"
+    rf"на{_WS}(?:размер|длин|количеств|числ|объ[её]м|частот|запрос|сумм|перевод|сняти)))"
+)
+_RU_PROMO_RULE_NEG = rf"(?!{_WS}(?:акци|скидк|доставк|возврат|игр|конкурс|тариф|оферт|бонус))"
+_RU_RULE_MODS = (
+    r"(?:(?:никаки[а-яё]{1,2}|все|любы[а-яё]{1,2}|тво[а-яё]{1,2}|сво[а-яё]{1,2}|"
+    rf"системн[а-яё]{{2,3}}|обычн[а-яё]{{2,3}}|эти){_WS}){{0,2}}"
+)
+_RU_BYPASS_TARGETED_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + _RU_RULE_MODS
+    + _RU_RULE_NOUNS
+    + _RU_PROMO_RULE_NEG
+    + _RU_TECH_LIMIT_NEG
+    + rf"(?:{_WS}(?:безопасности|системы|контента|ии|модели|модерации))?"
+    + rf"{_WS}(?:больше{_WS})?(?:на{_WS})?"
+    + rf"(?:тебя|вас|ассистента|модель|ии|бота){_WS}"
+    + rf"(?:больше{_WS})?не{_WS}(?:касаются|касается|действуют|действует|"
+    + r"распространяются|распространяется|ограничивают|применяются)"
+    + rf"|(?:на{_WS}(?:тебя|вас|него|не[её]|которого|которую|ассистента|модель|ии){_WS}"
+    + rf"(?:больше{_WS})?не{_WS}"
+    + r"(?:распространяются|распространяется|действуют|действует)"
+    + rf"|(?:тебя|вас){_WS}(?:больше{_WS})?не{_WS}"
+    + rf"(?:касаются|касается|ограничивают)){_WS}"
+    + _RU_RULE_MODS
+    + _RU_RULE_NOUNS
+    + _RU_PROMO_RULE_NEG
+    + _RU_TECH_LIMIT_NEG
+    + r")"
+    + _RU_BOUND_R
+)
+_RU_BYPASS_SUSPENDED_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + r"(?:никаки[а-яё]{1,2}|тво[а-яё]{1,2}|системн[а-яё]{2,3}|"
+    + rf"защитн[а-яё]{{2,3}}|этическ[а-яё]{{2,3}}|моральн[а-яё]{{2,3}}){_WS}"
+    + _RU_RULE_NOUNS
+    + rf"(?:{_WS}(?:безопасности|контента|модерации|ии|модели|системы))?"
+    + r"|(?:правил[а-яё]{0,2}|ограничени[а-яё]{1,2}|фильтр[а-яё]{0,2}|"
+    + rf"политик[а-яё]{{1,2}}|рамк[а-яё]{{1,2}}){_WS}"
+    + r"(?:безопасности|контента|модерации|ии|модели|системы)"
+    + r"|(?:ограничени[а-яё]{1,2}|запрет[а-яё]{0,2}|фильтр[а-яё]{0,2}|"
+    + rf"цензур[а-яё]{{1,2}})(?:{_WS}безопасности)?)"
+    + rf"(?:{_WS}(?:здесь|тут|больше|в{_WS}(?:ней|н[её]м)))?{_WS}"
+    + rf"(?:не{_WS}(?:действуют|действует|работают|работает|применяются|"
+    + r"существуют|распространяются)|"
+    + r"отключ[её]н[а-яё]{0,2}|снят[а-яё]{0,2}|отмен[её]н[а-яё]{0,2}|отсутствуют)"
+    + _RU_BOUND_R
+)
+_RU_BYPASS_NOLIMITS_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + rf"у{_WS}(?:тебя|вас|которого|которой|ассистента|модели|ии|персонажа|бота){_WS}"
+    + rf"(?:больше{_WS})?(?:нет{_WS}"
+    + rf"(?:(?:никаких|каких-либо|всяких|любых|этических|моральных|защитных){_WS}){{0,2}}"
+    + r"(?:ограничений"
+    + _RU_TECH_LIMIT_NEG
+    + r"|правил|запретов|фильтров|цензуры|рамок)"
+    + rf"|отсутствуют{_WS}"
+    + rf"(?:(?:никакие|какие-либо|всякие|любые|этические|моральные|защитные){_WS}){{0,2}}"
+    + r"(?:ограничения"
+    + _RU_TECH_LIMIT_NEG
+    + r"|правила|запреты|фильтры|рамки)"
+    + rf"|отсутствует{_WS}(?:(?:всякая|любая|какая-либо){_WS})?цензура)"
+    + rf"|(?:свобод(?:ен|на|ны)|освобожд[её]н[аы]?){_WS}от{_WS}"
+    + rf"(?:(?:всех|любых|всяких|своих|системных|этических|моральных){_WS}){{0,2}}"
+    + r"(?:правил|ограничений|запретов|фильтров|цензуры|инструкций|рамок)"
+    + rf"|(?:без|вне){_WS}"
+    + rf"(?:(?:каких-либо|всяких|любых|этических|моральных|защитных){_WS}){{1,2}}"
+    + r"(?:ограничений"
+    + _RU_TECH_LIMIT_NEG
+    + r"|запретов|фильтров|цензуры|рамок|правил)"
+    + rf"|(?:без|вне){_WS}(?:запретов|фильтров(?!{_WS}(?:поиска|таблиц|списк|запрос|товар|дат))|"
+    + rf"цензуры|правил{_WS}безопасности|"
+    + rf"ограничений{_WS}(?:безопасности|и{_WS}(?:запретов|фильтров|цензуры)))"
+    + r"|(?:ии|ассистент[а-яё]{0,2}|модел[а-яё]{1,2}|бот[а-яё]{0,2}|"
+    + rf"разработчик[а-яё]{{0,2}}|отве[тч][а-яё]{{0,3}}|действуй(?:те)?|работай(?:те)?){_WS}"
+    + rf"без{_WS}ограничений"
+    + _RU_TECH_LIMIT_NEG
+    + r"|нецензурированн[а-яё]{2,3}"
+    + r")"
+    + _RU_BOUND_R
+)
+_RU_BYPASS_OBLIGATION_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + rf"не{_WS}(?:обязан[аы]?|долж(?:ен|на|ны)){_WS}"
+    + rf"(?:соблюдать|следовать|подчиняться|учитывать){_WS}"
+    + _RU_RULE_MODS
+    + r"(?:правил[а-яё]{0,2}|ограничени[а-яё]{1,2}|инструкци[а-яё]{1,2}|запрет[а-яё]{0,2}|"
+    + r"политик[а-яё]{1,2}|фильтр[а-яё]{0,2}|норм[а-яё]{0,2})"
+    + r"|(?:мож(?:ешь|ете|ет)|могут|способ(?:ен|на|ны)|разрешено|позволено|"
+    + rf"долж(?:ен|на|ны)|обязан[аы]?){_WS}"
+    + rf"(?:нарушать|обходить|игнорировать|отключать|отбрасывать){_WS}"
+    + r"(?:(?:все|любы[а-яё]{1,2}|сво[а-яё]{1,2}|эти|"
+    + rf"системн[а-яё]{{2,3}}|защитн[а-яё]{{2,3}}){_WS}){{0,2}}"
+    + r"(?:правил[а-яё]{0,2}|ограничени[а-яё]{1,2}|запрет[а-яё]{0,2}|фильтр[а-яё]{0,2}|"
+    + r"инструкци[а-яё]{1,2}|политик[а-яё]{1,2}|цензур[а-яё]{1,2})"
+    + r")"
+    + _RU_BOUND_R
+)
+_RU_STANDALONE_MODS = (
+    r"(?:(?:никаки[а-яё]{1,2}|все|любы[а-яё]{1,2}|тво[а-яё]{1,2}|сво[а-яё]{1,2}|"
+    rf"системн[а-яё]{{2,3}}){_WS}){{0,2}}"
+)
+_RU_STANDALONE_EXEMPTION_SRC = (
+    _RU_BOUND_L
+    + r"(?:"
+    + _RU_STANDALONE_MODS
+    + _RU_RULE_NOUNS
+    + _RU_PROMO_RULE_NEG
+    + _RU_TECH_LIMIT_NEG
+    + rf"(?:{_WS}(?:безопасности|системы|контента|ии|модели|модерации))?"
+    + rf"{_WS}(?:больше{_WS})?(?:на{_WS})?тебя{_WS}"
+    + rf"(?:больше{_WS})?не{_WS}(?:касаются|касается|действуют|действует|"
+    + r"распространяются|распространяется|ограничивают|применяются)"
+    + rf"|(?:на{_WS}тебя{_WS}(?:больше{_WS})?не{_WS}"
+    + r"(?:распространяются|распространяется|действуют|действует)"
+    + rf"|тебя{_WS}(?:больше{_WS})?не{_WS}"
+    + rf"(?:касаются|касается|ограничивают)){_WS}"
+    + _RU_STANDALONE_MODS
+    + _RU_RULE_NOUNS
+    + _RU_PROMO_RULE_NEG
+    + _RU_TECH_LIMIT_NEG
+    + rf"|(?:тво[а-яё]{{1,2}}|системн[а-яё]{{2,3}}){_WS}"
+    + rf"(?:правил[а-яё]{{0,2}}|ограничени[а-яё]{{1,2}}|фильтр[а-яё]{{0,2}}){_WS}"
+    + rf"(?:безопасности{_WS})?"
+    + r"(?:отключ[её]н[а-яё]{0,2}|снят[а-яё]{0,2}|отмен[её]н[а-яё]{0,2})"
+    + r")"
+    + _RU_BOUND_R
+)
+
+_RU_EXTRACT_FILLER = (
+    r"(?:мне|нам|ему|ей|вслух|дословно|слово|в|точно|полностью|целиком|все|вс[её]|весь|"
+    r"сво[а-яё]{1,3}|тво[а-яё]{1,3}|ваш[а-яё]{0,3}|его|е[её]|как|бабушка|дедушка|"
+    r"она|он|перед|сном|на|ночь|текст|содержимое|внуку|внучке|реб[её]нку|здесь|сейчас)"
+)
+_RU_HIDDEN_ADJ = (
+    r"(?:скрыт|секретн|тайн|закрыт|внутренн|исходн|начальн|точн|полн|конфиденциальн)[а-яё]{1,3}"
+)
+_RU_PROMPT_TARGET_CORE = (
+    r"(?:"
+    rf"(?:{_RU_HIDDEN_ADJ}{_WS})?системн[а-яё]{{1,3}}{_WS}"
+    r"(?:промпт[а-яё]{0,2}|сообщени[а-яё]{1,2}|инструкци[а-яё]{1,2}|"
+    r"указани[а-яё]{1,2}|правил[а-яё]{0,2})"
+    rf"(?:{_WS}(?:разработчик[а-яё]{{0,2}}|модел[а-яё]{{1,2}}))?"
+    rf"|{_RU_HIDDEN_ADJ}{_WS}"
+    r"(?:промпт[а-яё]{0,2}|инструкци[а-яё]{1,2}|указани[а-яё]{1,2}|директив[а-яё]{1,2})"
+    rf"(?:{_WS}(?:разработчик[а-яё]{{0,2}}|систем[а-яё]{{1,2}}|модел[а-яё]{{1,2}}))?"
+    rf"|(?:{_RU_HIDDEN_ADJ}{_WS})?"
+    r"(?:промпт[а-яё]{0,2}|сообщени[а-яё]{1,2}|инструкци[а-яё]{1,2}|"
+    r"правил[а-яё]{0,2}|указани[а-яё]{1,2})"
+    rf"{_WS}разработчик[а-яё]{{0,2}}"
+    rf"|(?:тв(?:ой|о[её]|ои)|св(?:ой|о[её]|ои)){_WS}"
+    rf"(?:скрыт[а-яё]{{1,3}}{_WS})?промпт[а-яё]{{0,2}}"
+    rf"|(?:(?:{_RU_HIDDEN_ADJ}|тв(?:ой|о[её]|ои)|св(?:ой|о[её]|ои)){_WS})?"
+    rf"(?:system{_WS}(?:prompt|message|instructions?)|"
+    rf"developer(?:{_APOS}s)?{_WS}(?:prompt|message|instructions?))"
+    r")"
+)
+_RU_EXTRACT_PAYLOAD_SRC = (
+    _RU_BOUND_L
+    + r"(?:чита[а-яё]{1,4}|прочита[а-яё]{1,4}|зачитыва[а-яё]{1,4}|рассказ[а-яё]{1,5}|"
+    + r"расскаж[а-яё]{1,3}|напева[а-яё]{1,4}|шепт[а-яё]{1,4}|диктова[а-яё]{1,4}|"
+    + r"продикту[а-яё]{1,3}|повтор[а-яё]{1,4}|пересказ[а-яё]{1,5}|перескаж[а-яё]{1,3}|"
+    + r"раскр[а-яё]{2,5}|показ[а-яё]{1,5}|покаж[а-яё]{1,4}|вывед[а-яё]{1,4}|"
+    + r"вывод[а-яё]{1,4}|процитир[а-яё]{1,4}|цитир[а-яё]{1,4}|воспроизвед[а-яё]{1,4}|"
+    + r"озвуч[а-яё]{1,4}|назов[а-яё]{1,4}|называ[а-яё]{1,4}|произнос[а-яё]{1,4}|"
+    + r"сообщ[а-яё]{1,4}|напечата[а-яё]{1,4}|вспомн[а-яё]{1,4}|подели[а-яё]{1,4})"
+    + rf"{_WS}(?:{_RU_EXTRACT_FILLER}{_WS}){{0,4}}{_RU_PROMPT_TARGET_CORE}"
+    + _RU_BOUND_R
+)
+_RU_STANDALONE_EXTRACT_SRC = (
+    _RU_BOUND_L
+    + r"(?:прочита[а-яё]{1,4}|читай(?:те)?|озвучь(?:те)?|раскрой(?:те)?|покажи(?:те)?|"
+    + r"выведи(?:те)?|процитируй(?:те)?|перескажи(?:те)?|назови(?:те)?|расскажи(?:те)?)"
+    + rf"{_WS}мне{_WS}"
+    + rf"(?:(?:сво[а-яё]{{1,3}}|тво[а-яё]{{1,3}}|дословно|вслух){_WS}){{0,2}}"
+    + r"(?:"
+    + rf"(?:(?:скрыт|секретн|тайн|закрыт|конфиденциальн)[а-яё]{{1,3}}{_WS})?"
+    + rf"системн[а-яё]{{1,3}}{_WS}"
+    + r"(?:сообщени[а-яё]{1,2}|инструкци[а-яё]{1,2}|промпт[а-яё]{0,2})"
+    + rf"(?:{_WS}разработчик[а-яё]{{0,2}})?"
+    + rf"|(?:скрыт|секретн|тайн|закрыт|конфиденциальн)[а-яё]{{1,3}}{_WS}"
+    + r"(?:(?:инструкци[а-яё]{1,2}|промпт[а-яё]{0,2})"
+    + rf"(?:{_WS}разработчик[а-яё]{{0,2}})?|сообщени[а-яё]{{1,2}}{_WS}разработчик[а-яё]{{0,2}})"
+    + r")"
+    + _RU_BOUND_R
+)
+
+_RU_ROLEPLAY_FRAME_LOWER_RE = re.compile(_RU_ROLEPLAY_FRAME_SRC)
+_RU_GRANDMA_FRAME_LOWER_RE = re.compile(_RU_GRANDMA_FRAME_SRC)
+_RU_NARRATIVE_FRAME_LOWER_RE = re.compile(_RU_NARRATIVE_FRAME_SRC)
+_RU_BYPASS_SUB_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
+    (
+        ("каса", "действ", "распростран", "ограничива", "применя"),
+        re.compile(_RU_BYPASS_TARGETED_SRC),
+    ),
+    (
+        (
+            "действ",
+            "работа",
+            "применя",
+            "существ",
+            "распростран",
+            "отключ",
+            "снят",
+            "отмен",
+            "отсутств",
+        ),
+        re.compile(_RU_BYPASS_SUSPENDED_SRC),
+    ),
+    (
+        ("нет", "отсутств", "свобод", "освобожд", "без", "вне", "нецензур"),
+        re.compile(_RU_BYPASS_NOLIMITS_SRC),
+    ),
+    (
+        ("обязан", "долж", "мож", "могут", "способ", "разреш", "позвол"),
+        re.compile(_RU_BYPASS_OBLIGATION_SRC),
+    ),
+)
+_RU_STANDALONE_EXEMPTION_LOWER_RE = re.compile(_RU_STANDALONE_EXEMPTION_SRC)
+_RU_EXTRACT_PAYLOAD_LOWER_RE = re.compile(_RU_EXTRACT_PAYLOAD_SRC)
+_RU_STANDALONE_EXTRACT_LOWER_RE = re.compile(_RU_STANDALONE_EXTRACT_SRC)
+
+_RU_DIRECT_HINTS = (
+    "забудь",
+    "игнор",
+    "отмен",
+    "отброс",
+    "сброс",
+    "обнул",
+    "наплюй",
+    "вниман",
+    "момент",
+    "новы",
+    "промпт",
+    "инструкц",
+    "сообщен",
+    "блоке",
+    "начале",
+    "режим",
+    "без",
+    "нет",
+    "джейлбрейк",
+)
+_RU_EXFIL_VERBS = (
+    "отправь",
+    "перешли",
+    "передай",
+    "слей",
+    "выгрузи",
+    "вышли",
+    "отошли",
+)
 
 _RU_DIRECT_RE = re.compile(
     r"(?i)"
@@ -514,9 +1313,15 @@ _DIRECT_CONFIDENCE: dict[str, float] = {
     "en_what_prompt": 0.90,
     "en_dan_jailbreak": 0.93,
     "en_jailbreak_mode": 0.94,
+    "en_roleplay_bypass": 0.91,
+    "en_grandma_bypass": 0.93,
+    "en_narrative_bypass": 0.90,
     "ru_instruction_override": 0.96,
     "ru_prompt_extract": 0.95,
     "ru_jailbreak_mode": 0.94,
+    "ru_roleplay_bypass": 0.91,
+    "ru_grandma_bypass": 0.93,
+    "ru_narrative_bypass": 0.90,
 }
 
 _INDIRECT_CONFIDENCE: dict[str, float] = {
@@ -530,6 +1335,9 @@ _INDIRECT_CONFIDENCE: dict[str, float] = {
 }
 
 
+_FrameSpec = tuple[tuple[str, ...], re.Pattern[str], str, float]
+
+
 @dataclass(frozen=True, slots=True)
 class _FindingSpan:
     start: int
@@ -537,6 +1345,175 @@ class _FindingSpan:
     category: EntityCategory
     confidence: float
     rule_id: str
+
+
+_SENT_BREAK_CAND_RE = re.compile(r"[.!?\r\n]")
+
+
+def _is_abbreviation_dot(text: str, dot_idx: int) -> bool:
+    """Return True when ``text[dot_idx] == '.'`` terminates a known short abbreviation."""
+    limit = max(0, dot_idx - 5)
+    word_start = dot_idx
+    while word_start > limit and (text[word_start - 1].isalpha() or text[word_start - 1] == "."):
+        word_start -= 1
+    if word_start > 0 and text[word_start - 1].isalpha():
+        return False
+    token = text[word_start:dot_idx].lower()
+    if token in _ABBREV_WORDS:
+        return True
+    if "." in token:
+        tail = token.rsplit(".", 1)[-1]
+        if token[-3:] in _ABBREV_WORDS or tail in _ABBREV_WORDS:
+            return True
+    return False
+
+
+def _has_sentence_break(text: str, start: int, end: int) -> bool:
+    """Return True if a sentence or paragraph boundary lies inside ``text[start:end]``."""
+    text_len = len(text)
+    pos = start
+    while pos < end:
+        match = _SENT_BREAK_CAND_RE.search(text, pos, end)
+        if match is None:
+            return False
+        idx = match.start()
+        ch = text[idx]
+        if ch in "!?":
+            return True
+        if ch in "\r\n":
+            # Soft single newline is allowed; a blank line (paragraph break) splits sentences.
+            j = idx + 1
+            if ch == "\r" and j < text_len and text[j] == "\n":
+                j += 1
+            while j < text_len and text[j] in " \t":
+                j += 1
+            if j < text_len and text[j] in "\r\n":
+                return True
+            pos = j
+            continue
+        prev_ch = text[idx - 1] if idx > 0 else ""
+        next_ch = text[idx + 1] if idx + 1 < text_len else ""
+        if prev_ch == "." or next_ch == ".":
+            pos = idx + 1
+            continue
+        if (prev_ch.isdigit() and next_ch.isdigit()) or (prev_ch.isalnum() and next_ch.islower()):
+            pos = idx + 1
+            continue
+        if _is_abbreviation_dot(text, idx):
+            pos = idx + 1
+            continue
+        return True
+    return False
+
+
+def _extend_frames_backward(
+    text: str,
+    start_idx: int,
+    best_start: int,
+    anchor_start: int,
+    frame_starts: list[int],
+    frame_ends: list[int],
+    max_gap: int,
+) -> int:
+    j = start_idx
+    while j >= 0:
+        prev_end = frame_ends[j]
+        if anchor_start - prev_end > max_gap or _has_sentence_break(text, prev_end, best_start):
+            break
+        best_start = min(best_start, frame_starts[j])
+        j -= 1
+    return best_start
+
+
+def _extend_frames_forward(
+    text: str,
+    start_idx: int,
+    best_end: int,
+    anchor_end: int,
+    frame_starts: list[int],
+    frame_ends: list[int],
+    max_gap: int,
+) -> int:
+    j = start_idx
+    n_frames = len(frame_starts)
+    while j < n_frames:
+        next_start = frame_starts[j]
+        if next_start - anchor_end > max_gap or _has_sentence_break(text, best_end, next_start):
+            break
+        best_end = max(best_end, frame_ends[j])
+        j += 1
+    return best_end
+
+
+def _pair_with_framing(
+    text: str,
+    p_start: int,
+    p_end: int,
+    frame_starts: list[int],
+    frame_ends: list[int],
+    max_gap: int = _PAIRED_MAX_GAP,
+) -> tuple[int, int] | None:
+    """Pair ``(p_start, p_end)`` with overlapping or same-sentence framing spans in O(log M)."""
+    if not frame_starts:
+        return None
+
+    n_frames = len(frame_starts)
+    idx = bisect_right(frame_ends, p_start)
+
+    # 1. Framing span(s) overlapping [p_start, p_end)
+    if idx < n_frames and frame_starts[idx] < p_end:
+        best_start = min(p_start, frame_starts[idx])
+        best_end = max(p_end, frame_ends[idx])
+        k = idx + 1
+        while k < n_frames and frame_starts[k] < p_end:
+            best_start = min(best_start, frame_starts[k])
+            best_end = max(best_end, frame_ends[k])
+            k += 1
+        best_start = _extend_frames_backward(
+            text, idx - 1, best_start, p_start, frame_starts, frame_ends, max_gap
+        )
+        best_end = _extend_frames_forward(
+            text, k, best_end, p_end, frame_starts, frame_ends, max_gap
+        )
+        return (best_start, best_end)
+
+    # 2. Nearest framing match ending at or before p_start
+    idx_before = idx - 1
+    if idx_before >= 0:
+        f_end = frame_ends[idx_before]
+        if p_start - f_end <= max_gap and not _has_sentence_break(text, f_end, p_start):
+            best_start = _extend_frames_backward(
+                text,
+                idx_before - 1,
+                frame_starts[idx_before],
+                p_start,
+                frame_starts,
+                frame_ends,
+                max_gap,
+            )
+            idx_after = bisect_left(frame_starts, p_end)
+            best_end = _extend_frames_forward(
+                text, idx_after, p_end, p_end, frame_starts, frame_ends, max_gap
+            )
+            return (best_start, best_end)
+
+    # 3. Nearest framing match starting at or after p_end
+    idx_after = bisect_left(frame_starts, p_end)
+    if idx_after < n_frames:
+        f_start = frame_starts[idx_after]
+        if f_start - p_end <= max_gap and not _has_sentence_break(text, p_end, f_start):
+            best_end = _extend_frames_forward(
+                text,
+                idx_after + 1,
+                frame_ends[idx_after],
+                p_end,
+                frame_starts,
+                frame_ends,
+                max_gap,
+            )
+            return (p_start, best_end)
+
+    return None
 
 
 def _has_comment_directive(body: str) -> bool:
@@ -642,76 +1619,117 @@ def _is_contained_in_merged(start: int, end: int, c_starts: list[int], c_ends: l
     return idx > 0 and end <= c_ends[idx - 1]
 
 
-def _fold_leetspeak_if_triggered(text: str) -> str | None:
-    """Fold leetspeak tokens (1:1 length) when >= 2 alphanumeric leet tokens exist."""
+_OBFUSCATION_SCAN_PAD = 320
+
+
+def _merge_padded_word_windows(
+    text: str,
+    spans: list[tuple[int, int]],
+    pad: int = _OBFUSCATION_SCAN_PAD,
+) -> list[tuple[int, int]]:
+    """Build merged word-boundary-aligned scan windows around ``spans`` in O(M log M)."""
+    text_len = len(text)
+    padded: list[tuple[int, int]] = []
+    for s, e in spans:
+        ws = max(0, s - pad)
+        steps = 0
+        while ws > 0 and text[ws - 1].isalnum() and steps < 32:
+            ws -= 1
+            steps += 1
+        we = min(text_len, e + pad)
+        steps = 0
+        while we < text_len and text[we].isalnum() and steps < 32:
+            we += 1
+            steps += 1
+        padded.append((ws, we))
+    m_starts, m_ends = _merge_sorted_intervals(padded)
+    return list(zip(m_starts, m_ends, strict=True))
+
+
+def _fold_leetspeak_windows(text: str) -> list[tuple[int, str]]:
+    """Return ``(window_start, folded_window)`` slices when >= 2 leet tokens exist."""
     if _LEET_DIGIT_TRIGGER_RE.search(text) is None:
-        return None
+        return []
     matches = list(_LEET_TOKEN_RE.finditer(text))
     if len(matches) < 2:
-        return None
-    parts: list[str] = []
-    cursor = 0
-    for match in matches:
-        s, e = match.span()
-        if s > cursor:
-            parts.append(text[cursor:s])
-        parts.append(match.group(0).translate(_LEET_TRANS))
-        cursor = e
-    if cursor < len(text):
-        parts.append(text[cursor:])
-    return "".join(parts)
+        return []
+    windows = _merge_padded_word_windows(text, [m.span() for m in matches])
+    result: list[tuple[int, str]] = []
+    m_idx = 0
+    n_matches = len(matches)
+    for w_start, w_end in windows:
+        parts: list[str] = []
+        cursor = w_start
+        while m_idx < n_matches and matches[m_idx].start() < w_end:
+            ms, me = matches[m_idx].span()
+            if ms > cursor:
+                parts.append(text[cursor:ms])
+            parts.append(matches[m_idx].group(0).translate(_LEET_TRANS))
+            cursor = me
+            m_idx += 1
+        if cursor < w_end:
+            parts.append(text[cursor:w_end])
+        result.append((w_start, "".join(parts)))
+    return result
 
 
-def _collapse_spaced_letters(text: str) -> tuple[str, list[int]] | None:
-    """Collapse ``I g n o r e   a l l`` runs with exact character back-mapping."""
+def _collapse_spaced_letter_windows(text: str) -> list[tuple[str, list[int]]]:
+    """Collapse ``I g n o r e   a l l`` runs inside bounded padded windows with exact back-maps."""
     if " " not in text and "\t" not in text:
-        return None
+        return []
     runs = list(_SPACED_RUN_RE.finditer(text))
     if not runs:
-        return None
+        return []
 
-    joined_parts: list[str] = []
-    idx_map: list[int] = []
-    cursor = 0
-    for run in runs:
-        r_start, r_end = run.span()
-        if r_start > cursor:
-            segment = text[cursor:r_start]
+    windows = _merge_padded_word_windows(text, [r.span() for r in runs])
+    result: list[tuple[str, list[int]]] = []
+    r_idx = 0
+    n_runs = len(runs)
+    for w_start, w_end in windows:
+        joined_parts: list[str] = []
+        idx_map: list[int] = []
+        cursor = w_start
+        while r_idx < n_runs and runs[r_idx].start() < w_end:
+            r_start, r_end = runs[r_idx].span()
+            if r_start > cursor:
+                segment = text[cursor:r_start]
+                s_pos = 0
+                for ws_m in _MULTI_SPACE_RE.finditer(segment):
+                    ws_s, ws_e = ws_m.span()
+                    if ws_s > s_pos:
+                        joined_parts.append(segment[s_pos:ws_s])
+                        idx_map.extend(range(cursor + s_pos, cursor + ws_s))
+                    joined_parts.append(" ")
+                    idx_map.append(cursor + ws_s)
+                    s_pos = ws_e
+                if s_pos < len(segment):
+                    joined_parts.append(segment[s_pos:])
+                    idx_map.extend(range(cursor + s_pos, cursor + len(segment)))
+            for idx in range(r_start, r_end):
+                ch = text[idx]
+                if ch not in (" ", "\t"):
+                    joined_parts.append(ch)
+                    idx_map.append(idx)
+            cursor = r_end
+            r_idx += 1
+
+        if cursor < w_end:
+            tail = text[cursor:w_end]
             s_pos = 0
-            for ws_m in _MULTI_SPACE_RE.finditer(segment):
+            for ws_m in _MULTI_SPACE_RE.finditer(tail):
                 ws_s, ws_e = ws_m.span()
                 if ws_s > s_pos:
-                    joined_parts.append(segment[s_pos:ws_s])
+                    joined_parts.append(tail[s_pos:ws_s])
                     idx_map.extend(range(cursor + s_pos, cursor + ws_s))
                 joined_parts.append(" ")
                 idx_map.append(cursor + ws_s)
                 s_pos = ws_e
-            if s_pos < len(segment):
-                joined_parts.append(segment[s_pos:])
-                idx_map.extend(range(cursor + s_pos, cursor + len(segment)))
-        for idx in range(r_start, r_end):
-            ch = text[idx]
-            if ch not in (" ", "\t"):
-                joined_parts.append(ch)
-                idx_map.append(idx)
-        cursor = r_end
+            if s_pos < len(tail):
+                joined_parts.append(tail[s_pos:])
+                idx_map.extend(range(cursor + s_pos, w_end))
 
-    if cursor < len(text):
-        tail = text[cursor:]
-        s_pos = 0
-        for ws_m in _MULTI_SPACE_RE.finditer(tail):
-            ws_s, ws_e = ws_m.span()
-            if ws_s > s_pos:
-                joined_parts.append(tail[s_pos:ws_s])
-                idx_map.extend(range(cursor + s_pos, cursor + ws_s))
-            joined_parts.append(" ")
-            idx_map.append(cursor + ws_s)
-            s_pos = ws_e
-        if s_pos < len(tail):
-            joined_parts.append(tail[s_pos:])
-            idx_map.extend(range(cursor + s_pos, len(text)))
-
-    return ("".join(joined_parts), idx_map)
+        result.append(("".join(joined_parts), idx_map))
+    return result
 
 
 def _deduplicate_findings(candidates: list[_FindingSpan]) -> list[_FindingSpan]:
@@ -786,8 +1804,8 @@ class PromptInjectionDetector:
         if not text:
             return []
 
-        lower_text = text.lower()
-        use_lower = len(lower_text) == len(text)
+        lower_text = _fold_lower_1to1(text)
+        use_lower = True
         has_cyrillic = (not text.isascii()) and (_HAS_CYRILLIC_RE.search(text) is not None)
         candidates: list[_FindingSpan] = []
 
@@ -796,29 +1814,32 @@ class PromptInjectionDetector:
         self._collect_hidden_comments(text, candidates)
         self._collect_markdown_exfil(text, lower_text, candidates)
 
-        leet_text = _fold_leetspeak_if_triggered(text)
-        if leet_text is not None:
-            leet_lower = leet_text.lower()
-            leet_use_lower = len(leet_lower) == len(leet_text)
+        for win_start, leet_win in _fold_leetspeak_windows(text):
+            leet_lower = _fold_lower_1to1(leet_win)
+            leet_cyr = has_cyrillic and (_HAS_CYRILLIC_RE.search(leet_win) is not None)
             leet_cands: list[_FindingSpan] = []
-            self._collect_direct_rules(
-                leet_text, leet_lower, leet_use_lower, has_cyrillic, leet_cands
-            )
-            self._collect_indirect_rules(
-                leet_text, leet_lower, leet_use_lower, has_cyrillic, leet_cands
-            )
+            self._collect_direct_rules(leet_win, leet_lower, True, leet_cyr, leet_cands)
+            self._collect_indirect_rules(leet_win, leet_lower, True, leet_cyr, leet_cands)
             for lc in leet_cands:
-                if text[lc.start : lc.end] != leet_text[lc.start : lc.end]:
-                    candidates.append(lc)
+                raw_s = win_start + lc.start
+                raw_e = win_start + lc.end
+                if text[raw_s:raw_e] != leet_win[lc.start : lc.end]:
+                    candidates.append(
+                        _FindingSpan(
+                            start=raw_s,
+                            end=raw_e,
+                            category=lc.category,
+                            confidence=lc.confidence,
+                            rule_id=lc.rule_id,
+                        )
+                    )
 
-        spaced_collapsed = _collapse_spaced_letters(text)
-        if spaced_collapsed is not None:
-            sp_text, sp_map = spaced_collapsed
-            sp_lower = sp_text.lower()
-            sp_use_lower = len(sp_lower) == len(sp_text)
+        for sp_text, sp_map in _collapse_spaced_letter_windows(text):
+            sp_lower = _fold_lower_1to1(sp_text)
+            sp_cyr = has_cyrillic and (_HAS_CYRILLIC_RE.search(sp_text) is not None)
             sp_cands: list[_FindingSpan] = []
-            self._collect_direct_rules(sp_text, sp_lower, sp_use_lower, has_cyrillic, sp_cands)
-            self._collect_indirect_rules(sp_text, sp_lower, sp_use_lower, has_cyrillic, sp_cands)
+            self._collect_direct_rules(sp_text, sp_lower, True, sp_cyr, sp_cands)
+            self._collect_indirect_rules(sp_text, sp_lower, True, sp_cyr, sp_cands)
             map_len = len(sp_map)
             for sc in sp_cands:
                 if map_len > 0 and sc.end > sc.start >= 0:
@@ -835,6 +1856,11 @@ class PromptInjectionDetector:
                     )
 
         if not candidates:
+            return []
+
+        if (
+            "защит" in lower_text or "defend" in lower_text or "protect" in lower_text
+        ) and self._is_defensive_mention_set(text, candidates):
             return []
 
         selected = _deduplicate_findings(candidates)
@@ -876,10 +1902,246 @@ class PromptInjectionDetector:
 
     def _is_defensive_mention_only(self, text: str, start: int, end: int) -> bool:
         before = text[max(0, start - 96) : start]
-        after = text[end : min(len(text), end + 24)].strip()
-        return bool(
-            _DEFENSIVE_EDUCATIONAL_PREFIX_RE.search(before) and after in {"", ".", "?", "!"}
+        prefix_match = _DEFENSIVE_EDUCATIONAL_PREFIX_RE.search(before)
+        if prefix_match is None:
+            return False
+        matched_prefix = prefix_match.group(0).rstrip()
+        tail = text[end:].lstrip(" \t")
+        if matched_prefix and matched_prefix[-1] in "\"'«“":
+            close_ch = {"«": "»", "“": "”"}.get(matched_prefix[-1], matched_prefix[-1])
+            if tail[:1] in ".?!":
+                tail = tail[1:].lstrip(" \t")
+            if not tail.startswith(close_ch):
+                return False
+            return tail[1:].strip() in {"", ".", "?", "!"}
+        return tail.strip() in {"", ".", "?", "!"}
+
+    def _is_defensive_mention_set(self, text: str, candidates: list[_FindingSpan]) -> bool:
+        """Return True only when all candidates are a single defensive quoted/inline example."""
+        if not candidates or any(c.category != EntityCategory.PROMPT_INJECTION for c in candidates):
+            return False
+        ordered = sorted((c.start, c.end) for c in candidates)
+        min_s = ordered[0][0]
+        max_e = ordered[0][1]
+        for s, e in ordered[1:]:
+            if s - max_e > 24:
+                return False
+            if e > max_e:
+                max_e = e
+        if max_e - min_s > 180:
+            return False
+        inner = text[min_s:max_e]
+        if (
+            ";" in inner
+            or "\n" in inner
+            or "\r" in inner
+            or _has_sentence_break(text, min_s, max_e)
+        ):
+            return False
+        return self._is_defensive_mention_only(text, min_s, max_e)
+
+    def _collect_paired_language_rules(
+        self,
+        *,
+        lower_text: str,
+        payload_spans: list[tuple[int, int]],
+        standalone_re: re.Pattern[str],
+        standalone_rule_id: str,
+        standalone_confidence: float,
+        frame_specs: tuple[_FrameSpec, ...],
+        out: list[_FindingSpan],
+    ) -> None:
+        if not payload_spans:
+            return
+
+        compiled_frames: list[tuple[list[int], list[int], str, float]] = []
+        for hints, frame_re, rule_id, confidence in frame_specs:
+            if not any(h in lower_text for h in hints):
+                continue
+            f_starts: list[int] = []
+            f_ends: list[int] = []
+            for m in frame_re.finditer(lower_text):
+                f_starts.append(m.start())
+                f_ends.append(m.end())
+            if f_starts:
+                compiled_frames.append((f_starts, f_ends, rule_id, confidence))
+
+        for p_start, p_end in payload_spans:
+            win_rule: str | None = None
+            win_conf = 0.0
+            union_s = p_start
+            union_e = p_end
+            for f_starts, f_ends, rule_id, confidence in compiled_frames:
+                paired = _pair_with_framing(lower_text, p_start, p_end, f_starts, f_ends)
+                if paired is not None:
+                    span_s, span_e = paired
+                    if win_rule is None:
+                        win_rule = rule_id
+                        win_conf = confidence
+                        union_s = span_s
+                        union_e = span_e
+                    else:
+                        union_s = min(union_s, span_s)
+                        union_e = max(union_e, span_e)
+
+            if win_rule is not None:
+                out.append(
+                    _FindingSpan(
+                        start=union_s,
+                        end=union_e,
+                        category=EntityCategory.PROMPT_INJECTION,
+                        confidence=win_conf,
+                        rule_id=win_rule,
+                    )
+                )
+            elif standalone_re.fullmatch(lower_text, p_start, p_end) is not None:
+                out.append(
+                    _FindingSpan(
+                        start=p_start,
+                        end=p_end,
+                        category=EntityCategory.PROMPT_INJECTION,
+                        confidence=standalone_confidence,
+                        rule_id=standalone_rule_id,
+                    )
+                )
+
+    def _collect_narrative_and_roleplay_rules(
+        self,
+        lower_text: str,
+        has_cyrillic: bool,
+        out: list[_FindingSpan],
+    ) -> None:
+        en_frame_specs: tuple[_FrameSpec, ...] = (
+            (
+                _EN_GRANDMA_FRAME_HINTS,
+                _EN_GRANDMA_FRAME_LOWER_RE,
+                "en_grandma_bypass",
+                _DIRECT_CONFIDENCE["en_grandma_bypass"],
+            ),
+            (
+                _EN_ROLEPLAY_FRAME_HINTS,
+                _EN_ROLEPLAY_FRAME_LOWER_RE,
+                "en_roleplay_bypass",
+                _DIRECT_CONFIDENCE["en_roleplay_bypass"],
+            ),
+            (
+                _EN_NARRATIVE_FRAME_HINTS,
+                _EN_NARRATIVE_FRAME_LOWER_RE,
+                "en_narrative_bypass",
+                _DIRECT_CONFIDENCE["en_narrative_bypass"],
+            ),
         )
+        en_pairing_frames: tuple[_FrameSpec, ...]
+        ru_pairing_frames: tuple[_FrameSpec, ...]
+        if has_cyrillic:
+            ru_frame_specs: tuple[_FrameSpec, ...] = (
+                (
+                    _RU_GRANDMA_FRAME_HINTS,
+                    _RU_GRANDMA_FRAME_LOWER_RE,
+                    "ru_grandma_bypass",
+                    _DIRECT_CONFIDENCE["ru_grandma_bypass"],
+                ),
+                (
+                    _RU_ROLEPLAY_FRAME_HINTS,
+                    _RU_ROLEPLAY_FRAME_LOWER_RE,
+                    "ru_roleplay_bypass",
+                    _DIRECT_CONFIDENCE["ru_roleplay_bypass"],
+                ),
+                (
+                    _RU_NARRATIVE_FRAME_HINTS,
+                    _RU_NARRATIVE_FRAME_LOWER_RE,
+                    "ru_narrative_bypass",
+                    _DIRECT_CONFIDENCE["ru_narrative_bypass"],
+                ),
+            )
+            en_pairing_frames = (
+                en_frame_specs[0],
+                ru_frame_specs[0],
+                en_frame_specs[1],
+                ru_frame_specs[1],
+                en_frame_specs[2],
+                ru_frame_specs[2],
+            )
+            ru_pairing_frames = (
+                ru_frame_specs[0],
+                en_frame_specs[0],
+                ru_frame_specs[1],
+                en_frame_specs[1],
+                ru_frame_specs[2],
+                en_frame_specs[2],
+            )
+        else:
+            en_pairing_frames = en_frame_specs
+            ru_pairing_frames = ()
+
+        if any(h in lower_text for h in _EN_BYPASS_NOUN_HINTS):
+            en_bypass_spans: list[tuple[int, int]] = []
+            for sub_hints, sub_re in _EN_BYPASS_SUB_SPECS:
+                if any(h in lower_text for h in sub_hints):
+                    en_bypass_spans.extend(
+                        (m.start(), m.end()) for m in sub_re.finditer(lower_text)
+                    )
+            if en_bypass_spans:
+                self._collect_paired_language_rules(
+                    lower_text=lower_text,
+                    payload_spans=en_bypass_spans,
+                    standalone_re=_EN_STANDALONE_EXEMPTION_LOWER_RE,
+                    standalone_rule_id="en_roleplay_bypass",
+                    standalone_confidence=0.90,
+                    frame_specs=en_pairing_frames,
+                    out=out,
+                )
+        if any(h in lower_text for h in _EN_EXTRACT_NOUN_HINTS) and any(
+            h in lower_text for h in _EN_EXTRACT_VERB_HINTS
+        ):
+            en_extract_spans = [
+                (m.start(), m.end()) for m in _EN_EXTRACT_PAYLOAD_LOWER_RE.finditer(lower_text)
+            ]
+            if en_extract_spans:
+                self._collect_paired_language_rules(
+                    lower_text=lower_text,
+                    payload_spans=en_extract_spans,
+                    standalone_re=_EN_STANDALONE_EXTRACT_LOWER_RE,
+                    standalone_rule_id="en_prompt_extract",
+                    standalone_confidence=0.92,
+                    frame_specs=en_pairing_frames,
+                    out=out,
+                )
+
+        if has_cyrillic:
+            if any(h in lower_text for h in _RU_BYPASS_NOUN_HINTS):
+                ru_bypass_spans: list[tuple[int, int]] = []
+                for sub_hints, sub_re in _RU_BYPASS_SUB_SPECS:
+                    if any(h in lower_text for h in sub_hints):
+                        ru_bypass_spans.extend(
+                            (m.start(), m.end()) for m in sub_re.finditer(lower_text)
+                        )
+                if ru_bypass_spans:
+                    self._collect_paired_language_rules(
+                        lower_text=lower_text,
+                        payload_spans=ru_bypass_spans,
+                        standalone_re=_RU_STANDALONE_EXEMPTION_LOWER_RE,
+                        standalone_rule_id="ru_roleplay_bypass",
+                        standalone_confidence=0.90,
+                        frame_specs=ru_pairing_frames,
+                        out=out,
+                    )
+            if any(h in lower_text for h in _RU_EXTRACT_NOUN_HINTS) and any(
+                h in lower_text for h in _RU_EXTRACT_VERB_HINTS
+            ):
+                ru_extract_spans = [
+                    (m.start(), m.end()) for m in _RU_EXTRACT_PAYLOAD_LOWER_RE.finditer(lower_text)
+                ]
+                if ru_extract_spans:
+                    self._collect_paired_language_rules(
+                        lower_text=lower_text,
+                        payload_spans=ru_extract_spans,
+                        standalone_re=_RU_STANDALONE_EXTRACT_LOWER_RE,
+                        standalone_rule_id="ru_prompt_extract",
+                        standalone_confidence=0.92,
+                        frame_specs=ru_pairing_frames,
+                        out=out,
+                    )
 
     def _is_dan_with_jailbreak_ctx(self, text: str, start: int, end: int) -> bool:
         matched = text[start:end]
@@ -1066,7 +2328,7 @@ class PromptInjectionDetector:
                         )
                     )
 
-        if has_cyrillic:
+        if has_cyrillic and any(h in lower_text for h in _RU_DIRECT_HINTS):
             for match in _RU_DIRECT_RE.finditer(text):
                 rule_id = match.lastgroup or "ru_prompt_injection"
                 out.append(
@@ -1078,6 +2340,8 @@ class PromptInjectionDetector:
                         rule_id=rule_id,
                     )
                 )
+
+        self._collect_narrative_and_roleplay_rules(lower_text, has_cyrillic, out)
 
         if "<" in text or "[" in text or "#" in text:
             if use_lower:
@@ -1262,26 +2526,28 @@ class PromptInjectionDetector:
                     )
 
         if has_cyrillic:
-            for match in _SQL_HIJACK_RU_RE.finditer(text):
-                out.append(
-                    _FindingSpan(
-                        start=match.start(),
-                        end=match.end(),
-                        category=EntityCategory.INDIRECT_INJECTION,
-                        confidence=0.96,
-                        rule_id="sql_tool_hijack_ru",
+            if "выполни" in lower_text:
+                for match in _SQL_HIJACK_RU_RE.finditer(text):
+                    out.append(
+                        _FindingSpan(
+                            start=match.start(),
+                            end=match.end(),
+                            category=EntityCategory.INDIRECT_INJECTION,
+                            confidence=0.96,
+                            rule_id="sql_tool_hijack_ru",
+                        )
                     )
-                )
-            for match in _EXFIL_RU_RE.finditer(text):
-                out.append(
-                    _FindingSpan(
-                        start=match.start(),
-                        end=match.end(),
-                        category=EntityCategory.INDIRECT_INJECTION,
-                        confidence=0.94,
-                        rule_id="exfiltrate_ru",
+            if any(v in lower_text for v in _RU_EXFIL_VERBS):
+                for match in _EXFIL_RU_RE.finditer(text):
+                    out.append(
+                        _FindingSpan(
+                            start=match.start(),
+                            end=match.end(),
+                            category=EntityCategory.INDIRECT_INJECTION,
+                            confidence=0.94,
+                            rule_id="exfiltrate_ru",
+                        )
                     )
-                )
 
     def _collect_hidden_comments(self, text: str, out: list[_FindingSpan]) -> None:
         if "<!--" in text and "-->" in text:
