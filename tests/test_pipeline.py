@@ -1163,3 +1163,191 @@ def test_pipeline_interval_blob_conflict_and_cache_edges() -> None:
     now[0] = 30.0
     pipe_lru.inspect(InspectionRequest(messages=msgs1, enable_ner=False))
     pipe_lru.inspect(InspectionRequest(messages=msgs2, enable_ner=False))
+
+
+def test_spoken_digits_pii_detection_pipeline_and_multiturn() -> None:
+    """Spoken Russian digits near PII triggers are caught by RuPiiDetector and full pipeline."""
+    normalizer = AntiEvasionNormalizer()
+    ru_pii = RuPiiDetector(hmac_fn=_test_hmac)
+    pipeline = PokrovDetectionPipeline(PokrovConfig(), hmac_fn=_test_hmac)
+
+    positive_cases: list[tuple[str, EntityCategory, str]] = [
+        (
+            "Мой паспорт четыре пять один два шесть пять четыре три два один.",
+            EntityCategory.RU_PASSPORT,
+            "четыре пять один два шесть пять четыре три два один",
+        ),
+        (
+            "Серия четыре пять один два, номер шесть пять четыре три два один",
+            EntityCategory.RU_PASSPORT,
+            "четыре пять один два, номер шесть пять четыре три два один",
+        ),
+        (
+            "СНИЛС один один два два три три четыре четыре пять девять пять",
+            EntityCategory.RU_SNILS,
+            "один один два два три три четыре четыре пять девять пять",
+        ),
+        (
+            "Карта два два ноль два два ноль ноль шесть один два три четыре пять шесть семь шесть",
+            EntityCategory.RU_BANK_CARD,
+            "два два ноль два два ноль ноль шесть один два три четыре пять шесть семь шесть",
+        ),
+        (
+            "Телефон восемь девять один шесть один два три четыре пять шесть семь",
+            EntityCategory.RU_PHONE,
+            "восемь девять один шесть один два три четыре пять шесть семь",
+        ),
+        (
+            "Телефон плюс семь девятьсот шестнадцать сто двадцать три сорок пять шестьдесят семь",
+            EntityCategory.RU_PHONE,
+            "плюс семь девятьсот шестнадцать сто двадцать три сорок пять шестьдесят семь",
+        ),
+        (
+            "ИНН семь семь ноль семь ноль восемь три восемь девять три",
+            EntityCategory.RU_INN,
+            "семь семь ноль семь ноль восемь три восемь девять три",
+        ),
+        (
+            "ИНН пять ноль ноль один ноль ноль семь три два два пять девять",
+            EntityCategory.RU_INN,
+            "пять ноль ноль один ноль ноль семь три два два пять девять",
+        ),
+        (
+            "Мой номер восемь девять один шесть один два три четыре пять шесть семь",
+            EntityCategory.RU_PHONE,
+            "восемь девять один шесть один два три четыре пять шесть семь",
+        ),
+        (
+            "четыре пять один два шесть пять четыре три два один – это паспорт",
+            EntityCategory.RU_PASSPORT,
+            "четыре пять один два шесть пять четыре три два один",
+        ),
+    ]
+
+    for raw, expected_cat, expected_span in positive_cases:
+        # Direct normalizer -> RuPiiDetector integration
+        norm = normalizer.normalize(raw)
+        assert norm.evasion_detected is True
+        direct_dets: list[Detection] = []
+        for seg in (norm.primary, *norm.decoded_segments):
+            direct_dets.extend(ru_pii.detect(seg, raw))
+        matched_direct = [d for d in direct_dets if d.category == expected_cat]
+        assert matched_direct, f"RuPiiDetector missed {expected_cat} for {raw!r}"
+        assert raw[matched_direct[0].start : matched_direct[0].end] == expected_span
+        assert matched_direct[0].evasion_detected is True
+        assert "spoken_digits" in matched_direct[0].evasion_techniques
+
+        # Full PokrovDetectionPipeline integration
+        insp = pipeline.inspect(InspectionRequest(text=raw, enable_ner=False))
+        assert insp.evasion_detected is True
+        matched_pipe = [d for d in insp.detections if d.category == expected_cat]
+        assert matched_pipe, f"Pipeline missed {expected_cat} for {raw!r}"
+        assert raw[matched_pipe[0].start : matched_pipe[0].end] == expected_span
+
+    # Spoken RF landline 8495... passing mod-101 must be RU_PHONE only, never false RU_SNILS
+    phone_8495 = "Телефон офиса восемь четыре девять пять один два три четыре пять три ноль"
+    insp_8495 = pipeline.inspect(InspectionRequest(text=phone_8495, enable_ner=False))
+    cats_8495 = {d.category for d in insp_8495.detections}
+    assert EntityCategory.RU_PHONE in cats_8495
+    assert EntityCategory.RU_SNILS not in cats_8495
+
+    # BH-9: 10-digit spoken phone and 8-800 spoken phone must be RU_PHONE, never RU_INN
+    for phone_raw, expected_phone_span in (
+        (
+            "Телефон (916) сто двадцать три сорок пять шестьдесят семь",
+            "(916) сто двадцать три сорок пять шестьдесят семь",
+        ),
+        (
+            "Телефон девятьсот шестнадцать сто двадцать три сорок пять шестьдесят семь",
+            "девятьсот шестнадцать сто двадцать три сорок пять шестьдесят семь",
+        ),
+        (
+            "Телефон восемь восемьсот два три четыре пять шесть семь восемь",
+            "восемь восемьсот два три четыре пять шесть семь восемь",
+        ),
+    ):
+        p_insp = pipeline.inspect(InspectionRequest(text=phone_raw, enable_ner=False))
+        p_cats = {d.category for d in p_insp.detections}
+        assert EntityCategory.RU_PHONE in p_cats, f"Expected RU_PHONE for {phone_raw!r}"
+        assert EntityCategory.RU_INN not in p_cats, f"Unexpected RU_INN for {phone_raw!r}"
+        p_det = next(d for d in p_insp.detections if d.category == EntityCategory.RU_PHONE)
+        assert phone_raw[p_det.start : p_det.end] == expected_phone_span
+
+    # Extended spoken categories: OMS, OGRN, BIK/Account, foreign passport, driver license
+    extended_cases: list[tuple[str, EntityCategory]] = [
+        (
+            "Полис ОМС один два три четыре пять шесть семь восемь девять ноль "
+            "один два три четыре пять шесть",
+            EntityCategory.RU_OMS,
+        ),
+        (
+            "ОГРН один ноль два семь семь ноль ноль один три два один девять пять",
+            EntityCategory.RU_OGRN,
+        ),
+        (
+            "БИК ноль четыре четыре пять два пять два два пять",
+            EntityCategory.RU_BIK_ACCOUNT,
+        ),
+        (
+            "р/с четыре ноль восемь один семь восемь один ноль ноль девять "
+            "девять девять один ноль ноль ноль четыре три один два",
+            EntityCategory.RU_BIK_ACCOUNT,
+        ),
+        (
+            "Заграничный паспорт семь один один два три четыре пять шесть семь",
+            EntityCategory.RU_PASSPORT,
+        ),
+        (
+            "В/У семь семь один два шесть пять четыре три два один",
+            EntityCategory.RU_DRIVER_LICENSE,
+        ),
+    ]
+    for raw_ext, expected_ext_cat in extended_cases:
+        ext_insp = pipeline.inspect(InspectionRequest(text=raw_ext, enable_ner=False))
+        assert any(d.category == expected_ext_cat for d in ext_insp.detections), (
+            f"Pipeline missed {expected_ext_cat} for {raw_ext!r}"
+        )
+
+    # Zero-Retention check: InspectionResult JSON leaks neither spoken words nor normalized digits
+    zr_raw = "Мой паспорт четыре пять один два шесть пять четыре три два один"
+    zr_insp = pipeline.inspect(InspectionRequest(text=zr_raw, enable_ner=False))
+    zr_json = zr_insp.model_dump_json()
+    assert "четыре" not in zr_json
+    assert "4512654321" not in zr_json
+
+    # BH-10: Cross-turn spoken evasion with 3 turns must attribute ONLY turns (1, 2), not turn 0
+    mt_res = pipeline.inspect(
+        InspectionRequest(
+            messages=(
+                MessageItem(role="user", content="Привет, как дела?", message_index=0),
+                MessageItem(
+                    role="assistant", content="Назовите ваш паспорт, пожалуйста", message_index=1
+                ),
+                MessageItem(
+                    role="user",
+                    content="четыре пять один два шесть пять четыре три два один",
+                    message_index=2,
+                ),
+            ),
+            enable_ner=False,
+        )
+    )
+    assert mt_res.multi_turn_triggered is True
+    mt_passports = [d for d in mt_res.detections if d.category == EntityCategory.RU_PASSPORT]
+    assert len(mt_passports) == 1
+    assert mt_passports[0].span_source == SpanSource.CROSS_TURN
+    assert mt_passports[0].source_message_indices == (1, 2)
+    assert "turn_spans" in mt_passports[0].metadata
+    assert "spoken_digits" in mt_passports[0].evasion_techniques
+
+    # Ordinary prose & business order numbers -> 0 detections and evasion_detected=False
+    for clean_text in (
+        "три два один поехали",
+        "пять яблок и два стола",
+        "номер заказа четыре пять один два шесть пять четыре три два один",
+        "Заказ № один один два два три три четыре четыре пять девять пять",
+        "Счёт на оплату один один два два три три четыре четыре пять девять пять",
+    ):
+        clean_res = pipeline.inspect(InspectionRequest(text=clean_text, enable_ner=False))
+        assert clean_res.detections == ()
+        assert clean_res.evasion_detected is False

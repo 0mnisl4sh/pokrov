@@ -1182,9 +1182,12 @@ class PokrovDetectionPipeline:
         def _pair_triggers(pair: tuple[_WindowTurn, _WindowTurn]) -> bool:
             for sep in (" ", "\n"):
                 raw_pair, seg_pair, _ = _build_joined_segment(pair, sep)
-                dets = self._run_layer1_on_segments((seg_pair,), raw_pair, layer1_detectors)
+                norm_pair = self._normalizer.normalize(raw_pair)
+                pair_segs: tuple[NormalizedSegment, ...] = (seg_pair, *norm_pair.decoded_segments)
+                dets = self._run_layer1_on_segments(pair_segs, raw_pair, layer1_detectors)
                 for l2_det in mt_layer2:
-                    dets.extend(l2_det.detect(seg_pair, raw_pair))
+                    for s_item in pair_segs:
+                        dets.extend(_run_detector_preserving_blob_inner(l2_det, s_item, raw_pair))
                 if any(d.category == category for d in dets):
                     return True
             return False
