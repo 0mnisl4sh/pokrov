@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -382,6 +383,97 @@ def test_policy_engine_principal_overrides_and_filtering() -> None:
 
     with pytest.raises(ValueError, match="Unknown policy profile"):
         engine.evaluate(dup_res, profile="does-not-exist")
+
+
+def test_policy_engine_evaluate_uses_atomic_config_snapshot() -> None:
+    """DEF-04: evaluate() must read a single self._config snapshot across the entire call."""
+    cfg_a = PokrovConfig(
+        active_profile="strict-fstec-117",
+        router=RouterConfig(local_upstream="local-a"),
+    )
+    cfg_b = PokrovConfig(
+        active_profile="dev-audit",
+        router=RouterConfig(local_upstream="local-b"),
+    )
+    pii_res = InspectionResult(detections=(_det(EntityCategory.RU_PASSPORT, confidence=0.95),))
+
+    # 1a. Deterministic swap right on reading active_profile (before get_profile runs)
+    class _SwapOnActiveProfileConfig(PokrovConfig):
+        def __getattribute__(self, name: str) -> object:
+            val = super().__getattribute__(name)
+            if name == "active_profile" and engine_ap.config is self:
+                engine_ap.set_config(cfg_b)
+            return val
+
+    swap_ap_cfg = _SwapOnActiveProfileConfig(
+        active_profile="strict-fstec-117",
+        router=RouterConfig(local_upstream="local-a"),
+    )
+    engine_ap = DeclarativePolicyEngine(swap_ap_cfg)
+    ap_decision = engine_ap.evaluate(pii_res)
+    assert ap_decision.action == Action.ROUTE_LOCAL
+    assert ap_decision.target_upstream == "local-a"
+    assert "strict-fstec-117" in ap_decision.reason
+    assert engine_ap.config is cfg_b
+
+    # 1b. Deterministic swap inside get_profile (before router.local_upstream read)
+    class _SwapOnGetProfileConfig(PokrovConfig):
+        def get_profile(self, name: str | None = None) -> ProfileConfig:
+            engine.set_config(cfg_b)
+            return super().get_profile(name)
+
+    swap_cfg = _SwapOnGetProfileConfig(
+        active_profile="strict-fstec-117",
+        router=RouterConfig(local_upstream="local-a"),
+    )
+    engine = DeclarativePolicyEngine(swap_cfg)
+    decision = engine.evaluate(pii_res)
+    assert decision.action == Action.ROUTE_LOCAL
+    assert decision.target_upstream == "local-a"
+    assert "strict-fstec-117" in decision.reason
+    assert engine.config is cfg_b
+
+    # Subsequent call sees the new config cleanly
+    next_decision = engine.evaluate(pii_res)
+    assert next_decision.action == Action.FLAG
+    assert next_decision.target_upstream is None
+    assert "dev-audit" in next_decision.reason
+
+    # 2. Empty profiles fallback with profile=None remains intact
+    empty_engine = DeclarativePolicyEngine(PokrovConfig(profiles={}))
+    empty_dec = empty_engine.evaluate(pii_res)
+    assert empty_dec.action == Action.ALLOW
+
+    # 3. Concurrent set_config + evaluate stress: zero mixed-state decisions (never deadlocks)
+    conc_engine = DeclarativePolicyEngine(cfg_a)
+    stop_event = threading.Event()
+
+    def _writer() -> None:
+        idx = 0
+        while not stop_event.is_set():
+            conc_engine.set_config(cfg_b if idx % 2 else cfg_a)
+            idx += 1
+
+    def _reader() -> None:
+        for _ in range(200):
+            dec = conc_engine.evaluate(pii_res)
+            if dec.action == Action.ROUTE_LOCAL:
+                assert dec.target_upstream == "local-a"
+                assert "strict-fstec-117" in dec.reason
+            else:
+                assert dec.action == Action.FLAG
+                assert dec.target_upstream is None
+                assert "dev-audit" in dec.reason
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        writer_fut = pool.submit(_writer)
+        try:
+            reader_futs = [pool.submit(_reader) for _ in range(4)]
+            for fut in reader_futs:
+                fut.result()
+        finally:
+            stop_event.set()
+            writer_fut.result()
 
 
 # ---------------------------------------------------------------------------

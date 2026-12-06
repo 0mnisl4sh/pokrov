@@ -818,6 +818,118 @@ async def test_principal_scoped_vault_blocks_cross_session_exfiltration(tmp_path
         assert "45 12" not in bob_reply
 
 
+async def test_extract_session_id_bounds_oversized_headers_without_vault_bloat_or_collisions(
+    tmp_path: Path,
+) -> None:
+    """DEF-04: Oversized X-Pokrov-Session-Id is bounded cleanly without Vault bloat or collision."""
+    cfg = PokrovConfig(
+        active_profile="balanced-152fz",
+        audit=AuditConfig(enabled=True, db_path=str(tmp_path / "audit.db")),
+    )
+    app = create_default_app(cfg)
+    runtime = app.state.gateway
+
+    # Exact boundary (128 preserved, 129+ compacted to deterministic ASCII HMAC token)
+    exact_128 = "s" * 128
+    assert runtime.extract_session_id({"x-pokrov-session-id": exact_128}, fallback_id="fb") == (
+        exact_128
+    )
+
+    over_a = ("a" * 128) + "-session-1"
+    over_b = ("a" * 128) + "-session-2"
+    sid_a1 = runtime.extract_session_id({"x-pokrov-session-id": over_a}, fallback_id="fb")
+    sid_a2 = runtime.extract_session_id({"x-pokrov-session-id": over_a}, fallback_id="fb")
+    sid_b = runtime.extract_session_id({"x-pokrov-session-id": over_b}, fallback_id="fb")
+
+    assert sid_a1 == sid_a2
+    assert sid_a1 != sid_b
+    assert sid_a1.startswith("sid:")
+    assert sid_b.startswith("sid:")
+    assert len(sid_a1) <= 128 and sid_a1.isascii()
+    assert len(sid_b) <= 128 and sid_b.isascii()
+
+    # Domain separation from AuditStore value_hmac & restart stability without audit.hmac_salt
+    assert sid_a1 != f"sid:{runtime.compute_hmac_digest(over_a)[:32]}"
+    restarted_app = create_default_app(
+        PokrovConfig(
+            active_profile="balanced-152fz",
+            audit=AuditConfig(enabled=False, hmac_salt=""),
+        )
+    )
+    assert (
+        restarted_app.state.gateway.extract_session_id(
+            {"x-pokrov-session-id": over_a}, fallback_id="fb"
+        )
+        == sid_a1
+    )
+
+    # Control characters stripped before length check; oversized body/fallback also bounded
+    assert (
+        runtime.extract_session_id(
+            {"x-pokrov-session-id": ("\x00" * 150) + "short-ok\r\n"},
+            fallback_id="fb",
+        )
+        == "short-ok"
+    )
+    body_bounded = runtime.extract_session_id({}, fallback_id="fb", body_session="b" * 256)
+    fb_bounded = runtime.extract_session_id({}, fallback_id="f" * 256)
+    assert body_bounded.startswith("sid:") and len(body_bounded) <= 128
+    assert fb_bounded.startswith("sid:") and len(fb_bounded) <= 128
+
+    # End-to-end HTTP check: same-prefix oversized headers stay isolated in Vault and deterministic
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client,
+    ):
+        r1 = await client.post(
+            "/v1/inspect/context",
+            headers={"X-Pokrov-Principal": "alice", "X-Pokrov-Session-Id": over_a},
+            json={"text": "Паспорт серия 45 12 номер 654321"},
+        )
+        assert r1.status_code == 200
+        placeholder = r1.json()["sanitized_text"]
+        assert "<PKR:RU_PASSPORT:" in placeholder
+
+        # Same oversized header deterministically restores the placeholder
+        r_same = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Pokrov-Principal": "alice", "X-Pokrov-Session-Id": over_a},
+            json={"messages": [{"role": "user", "content": placeholder}]},
+        )
+        assert "654321" in r_same.json()["choices"][0]["message"]["content"]
+
+        # Distinct oversized header sharing the first 128 chars MUST NOT collide into Session A
+        r_other = await client.post(
+            "/v1/chat/completions",
+            headers={"X-Pokrov-Principal": "alice", "X-Pokrov-Session-Id": over_b},
+            json={"messages": [{"role": "user", "content": placeholder}]},
+        )
+        assert "654321" not in r_other.json()["choices"][0]["message"]["content"]
+
+        # Vault internal keys must remain bounded (no raw 138-char session id stored)
+        vault_keys = list(app.state.services.vault._entries.keys())
+        assert vault_keys
+        for scoped_sid, _ in vault_keys:
+            assert over_a not in scoped_sid
+            assert len(scoped_sid) <= 160
+
+        await app.state.audit_dispatcher.flush()
+        events = app.state.audit_store.query(limit=20)
+        assert events
+        expected_hmacs = {
+            runtime.compute_session_hmac(sid_a1),
+            runtime.compute_session_hmac(sid_b),
+        }
+        for ev in events:
+            raw_json = ev.model_dump_json()
+            assert over_a not in raw_json
+            assert over_b not in raw_json
+            assert ev.session_id_hmac in expected_hmacs
+
+
 async def test_zero_retention_credential_and_user_pii_hashing() -> None:
     """Verify P0-03: short ASIA/custom Bearer tokens and email/phone users are HMAC-hashed."""
     app, _p, _v, _c, _l, audit_store, _s, _cl = _build_test_harness()

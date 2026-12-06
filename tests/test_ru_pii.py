@@ -308,6 +308,160 @@ def test_snils_confidence_tiers_formatted_positive_and_redos_safety() -> None:
         assert elapsed_ms < 50.0 * _timing_scale()
 
 
+def test_snils_suppresses_landline_tollfree_and_e164_phones_while_keeping_explicit_snils() -> None:
+    """DEF-01: RF landline/toll-free/+7 phones matching mod-101 must not false-positive as SNILS."""
+    from pokrov.detectors.ru_pii import _PHONE_POS_RE
+
+    # Confirm all phone test fixtures genuinely satisfy the SNILS mod-101 checksum
+    for candidate in (
+        "84951234530",
+        "88005553505",
+        "88121234589",
+        "83431234576",
+        "74951234521",
+        "78005553597",
+        "79161234511",
+    ):
+        assert is_valid_snils(candidate), f"Expected mod-101 valid fixture: {candidate}"
+
+    detector = RuPiiDetector()
+
+    # Landline, toll-free, E.164 +7, and phone-labeled 7-prefix numbers -> RU_PHONE only, no SNILS
+    for phone_text in (
+        "Телефон офиса: 84951234530",
+        "Горячая линия 88005553505",
+        "84951234530",
+        "88005553505",
+        "88121234589",
+        "83431234576",
+        "+74951234521",
+        "+78005553597",
+        "Телефон офиса: 74951234521",
+        "Горячая линия 78005553597",
+        "Колл-центр 78005553597",
+        "Колл центр 78005553597",
+        "Call center 78005553597",
+        "Страховой агент 84951234530",
+        "Страховой агент 88005553505",
+    ):
+        dets = detector.detect(_seg(phone_text), phone_text)
+        cats = {d.category for d in dets}
+        assert EntityCategory.RU_PHONE in cats, f"Missed RU_PHONE in {phone_text!r}"
+        assert EntityCategory.RU_SNILS not in cats, f"False RU_SNILS in {phone_text!r}"
+
+    # Mixed SNILS + phone sentences (commas, periods, parens, space-separated, +7)
+    for mixed in (
+        "СНИЛС 112-233-445 95, телефон офиса 84951234530",
+        "СНИЛС 112-233-445 95, горячая линия 88005553505",
+        "СНИЛС 112-233-445 95 (телефон 84951234530)",
+        "СНИЛС 112-233-445 95, телефон 74951234521",
+        "СНИЛС 112-233-445 95, тел. 74951234521",
+        "Тел. 74951234521, СНИЛС 112-233-445 95",
+        "СНИЛС 112-233-445 95, моб. 74951234521",
+        "СНИЛС 112-233-445 95. Тел. 78005553597",
+        "СНИЛС 112-233-445 95 (+74951234521)",
+        "СНИЛС 112-233-445 95 (+79161234511)",
+        "СНИЛС 112-233-445 95 / +78005553597",
+        "Телефон: 84951234530 СНИЛС: 112-233-445 95",
+        "Телефон 84951234530 (СНИЛС 112-233-445 95)",
+        "Телефон: 74951234521 СНИЛС: 112-233-445 95",
+        "Горячая линия: 88005553505 (СНИЛС 112-233-445 95)",
+        "СНИЛС 112-233-445 95, 84951234530",
+    ):
+        dets = detector.detect(_seg(mixed), mixed)
+        snils_vals = [mixed[d.start : d.end] for d in dets if d.category == EntityCategory.RU_SNILS]
+        phone_vals = [mixed[d.start : d.end] for d in dets if d.category == EntityCategory.RU_PHONE]
+        assert snils_vals == ["112-233-445 95"], f"Unexpected SNILS in {mixed!r}: {snils_vals}"
+        assert len(phone_vals) == 1, f"Expected phone in {mixed!r}: {phone_vals}"
+
+    # Explicit RF-prefixed SNILS alongside a separate-clause phone must not duplicate as RU_PHONE
+    for snils_and_phone, expected_snils, expected_phone in (
+        (
+            "СНИЛС: 84951234530, телефон 89161234567",
+            "84951234530",
+            "89161234567",
+        ),
+        (
+            "СНИЛС 84951234530, горячая линия 88005553505",
+            "84951234530",
+            "88005553505",
+        ),
+    ):
+        dets = detector.detect(_seg(snils_and_phone), snils_and_phone)
+        snils_vals = [
+            snils_and_phone[d.start : d.end] for d in dets if d.category == EntityCategory.RU_SNILS
+        ]
+        phone_vals = [
+            snils_and_phone[d.start : d.end] for d in dets if d.category == EntityCategory.RU_PHONE
+        ]
+        assert snils_vals == [expected_snils]
+        assert phone_vals == [expected_phone]
+
+    # Explicit SNILS context or formatted delimiters still detect RU_SNILS
+    for explicit_snils, expected_conf in (
+        ("СНИЛС: 84951234530", 0.99),
+        ("СНИЛС 88005553505", 0.99),
+        ("849-512-345 30", 0.95),
+        ("880-055-535 05", 0.95),
+        ("Телефон: 84951234530 (СНИЛС)", 0.99),
+    ):
+        dets = detector.detect(_seg(explicit_snils), explicit_snils)
+        snils_dets = [d for d in dets if d.category == EntityCategory.RU_SNILS]
+        assert len(snils_dets) == 1, f"Missed explicit SNILS in {explicit_snils!r}"
+        assert snils_dets[0].confidence == pytest.approx(expected_conf)
+
+    # Real non-phone bare SNILS after a phone number must NOT be suppressed by nearby _PHONE_POS_RE
+    combo = "Телефон +7 (916) 111-22-33, 11223344595"
+    combo_dets = detector.detect(_seg(combo), combo)
+    combo_snils = [
+        combo[d.start : d.end] for d in combo_dets if d.category == EntityCategory.RU_SNILS
+    ]
+    assert combo_snils == ["11223344595"]
+    assert any(d.category == EntityCategory.RU_PHONE for d in combo_dets)
+
+    # Full pipeline check (with collapse_split_digits): formatted 7-prefix phones stay RU_PHONE only
+    from pokrov.core.config import PokrovConfig
+    from pokrov.core.contracts import InspectionRequest
+    from pokrov.detectors.pipeline import PokrovDetectionPipeline
+
+    pipeline = PokrovDetectionPipeline(PokrovConfig())
+    for pipe_phone in (
+        "7 495 123 45 21",
+        "7-495-123-45-21",
+        "7 800 555 35 97",
+        "7-800-555-35-97",
+    ):
+        res = pipeline.inspect(InspectionRequest(text=pipe_phone))
+        cats = {d.category for d in res.detections}
+        assert EntityCategory.RU_PHONE in cats, f"Pipeline missed RU_PHONE in {pipe_phone!r}"
+        assert EntityCategory.RU_SNILS not in cats, f"Pipeline false RU_SNILS in {pipe_phone!r}"
+
+    for pipe_mixed in (
+        "СНИЛС 112-233-445 95, 7-495-123-45-21",
+        "СНИЛС 112-233-445 95 (+7 495 123 45 21)",
+    ):
+        res = pipeline.inspect(InspectionRequest(text=pipe_mixed))
+        snils_vals = [
+            pipe_mixed[d.start : d.end]
+            for d in res.detections
+            if d.category == EntityCategory.RU_SNILS
+        ]
+        phone_vals = [
+            pipe_mixed[d.start : d.end]
+            for d in res.detections
+            if d.category == EntityCategory.RU_PHONE
+        ]
+        assert snils_vals == ["112-233-445 95"]
+        assert len(phone_vals) == 1
+
+    # Expanded _PHONE_POS_RE stays linear and ReDoS-safe
+    assert _is_unsafe_regex(_PHONE_POS_RE.pattern) is False
+    for payload in ("горячая" + (" " * 30_000), "колл-центр" + ("а" * 30_000)):
+        t0 = time.perf_counter()
+        _PHONE_POS_RE.search(payload)
+        assert (time.perf_counter() - t0) * 1000.0 < 50.0 * _timing_scale()
+
+
 @pytest.mark.parametrize(
     ("text", "expected_valid", "expected_subtype"),
     [

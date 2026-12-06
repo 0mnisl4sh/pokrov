@@ -266,8 +266,10 @@ _OMS_POS_RE = re.compile(
     r"(?<![а-яёa-z])(?:омс|oms|полис\w*|медполис\w*|страхов\w*|фомс|тфомс|енп)(?![а-яёa-z])",
 )
 _PHONE_POS_RE = re.compile(
-    r"(?<![а-яёa-z])(?:тел(?:ефон\w*)?|phone\w*|моб(?:ильн\w*)?|whatsapp|telegram|viber|"
-    r"звон\w*|контакт\w*)(?![а-яёa-z])",
+    r"(?<![а-яёa-z])(?:тел(?:\.|ефон\w*)?|phone\w*|моб(?:\.|ильн\w*)?|whatsapp|telegram|viber|"
+    r"звон\w*|контакт\w*|"
+    r"горяч[а-яё]{2,3}[ \t\u00a0]{1,4}лини[а-яё]{1,2}|"
+    r"колл[ \t\u00a0\-–—]?центр[а-яё]*|call[ \t\u00a0\-–—]?center[a-z]*)(?![а-яёa-z])",
 )
 _AUTO_POS_RE = re.compile(
     r"(?<![а-яёa-z])(?:авто\w*|машин\w*|госномер\w*|грз|птс|стс|тс|такси)(?![а-яёa-z])",
@@ -320,6 +322,10 @@ _CBR_CURRENCIES: frozenset[str] = frozenset({"810", "643", "840", "978", "156"})
 
 _MAX_CUSTOM_PATTERN_LEN = 2000
 _BIK_ACCOUNT_PROXIMITY = 450
+_RF_PHONE_BARE_PREFIXES: frozenset[str] = frozenset({"79", "83", "84", "87", "88", "89"})
+_RF_PHONE_CTX_7_PREFIXES: frozenset[str] = frozenset({"73", "74", "77", "78"})
+_RF_PHONE_ALL_PREFIXES: frozenset[str] = _RF_PHONE_BARE_PREFIXES | _RF_PHONE_CTX_7_PREFIXES
+_FOLLOWING_NUM_RE = re.compile(r"[ \t\u00a0:=№#\-–—]{0,8}\d")
 
 
 def _digits(value: str) -> str:
@@ -814,6 +820,7 @@ class RuPiiDetector:
         segment: NormalizedSegment,
         text: str,
         text_lower: str,
+        raw_text: str,
         results: list[Detection],
     ) -> tuple[
         set[tuple[int, int]],
@@ -850,22 +857,60 @@ class RuPiiDetector:
                 continue
             is_bare = len(raw) == 11
             if is_bare:
-                if digits[:2] in {"79", "89"} and not has_snils_ctx:
-                    continue
-                neg_matches = list(_SNILS_NEG_RE.finditer(win))
-                if neg_matches:
-                    has_local_pos = any(
-                        _same_clause(win, pm.start(), pm.end(), rel_start, rel_end)
-                        for pm in pos_matches
+                local_pos = [
+                    pm
+                    for pm in pos_matches
+                    if _same_clause(win, pm.start(), pm.end(), rel_start, rel_end)
+                    and not (pm.start() >= rel_end and _FOLLOWING_NUM_RE.match(win, pm.end()))
+                ]
+                has_local_pos = bool(local_pos)
+                prefix2 = digits[:2]
+                if prefix2 in _RF_PHONE_ALL_PREFIXES:
+                    preceded_by_plus = m.start() > 0 and text[m.start() - 1] == "+"
+                    if preceded_by_plus and prefix2[0] == "7":
+                        continue
+                    if (
+                        prefix2 in _RF_PHONE_CTX_7_PREFIXES
+                        and segment.span_source == SpanSource.DIRECT
+                        and segment.index_map
+                    ):
+                        orig_s, orig_e = segment.map_span(m.start(), m.end())
+                        orig_slice = raw_text[orig_s:orig_e]
+                        if len(orig_slice) > 11 and _PHONE_RE.fullmatch(orig_slice):
+                            continue
+                    phone_matches = list(_PHONE_POS_RE.finditer(win))
+                    has_phone_ctx = bool(phone_matches)
+                    has_local_phone = any(
+                        _same_clause(win, ph.start(), ph.end(), rel_start, rel_end)
+                        for ph in phone_matches
                     )
-                    if not has_snils_ctx or (
+                    phone_overrides_pos = has_local_pos and any(
+                        _same_clause(win, ph.start(), ph.end(), rel_start, rel_end)
+                        and ph.end() <= rel_start
+                        and all(pm.end() <= ph.start() for pm in local_pos)
+                        for ph in phone_matches
+                    )
+                    if prefix2 in _RF_PHONE_BARE_PREFIXES:
+                        if not has_local_pos or phone_overrides_pos:
+                            continue
+                    elif has_phone_ctx and (
+                        not has_snils_ctx
+                        or (not has_local_pos and has_local_phone)
+                        or phone_overrides_pos
+                    ):
+                        continue
+                neg_matches = list(_SNILS_NEG_RE.finditer(win))
+                if neg_matches and (
+                    not has_snils_ctx
+                    or (
                         not has_local_pos
                         and any(
                             _same_clause(win, nm.start(), nm.end(), rel_start, rel_end)
                             for nm in neg_matches
                         )
-                    ):
-                        continue
+                    )
+                ):
+                    continue
             conf = 0.95 if not is_bare else 0.65
             if has_snils_ctx:
                 conf = 0.99
@@ -1250,7 +1295,6 @@ class RuPiiDetector:
 
     def detect(self, segment: NormalizedSegment, raw_text: str) -> list[Detection]:
         """Detect Russian PII, financial identifiers, contacts, and custom patterns."""
-        _ = raw_text
         text = segment.text
         if not text or not text.strip():
             return []
@@ -1263,7 +1307,7 @@ class RuPiiDetector:
         phone_spans: set[tuple[int, int]] = set()
         if has_two_digits:
             snils_spans, dl_spans, passport_spans, inn_spans, account_spans = (
-                self._detect_multi_digit_entities(segment, text, text_lower, results)
+                self._detect_multi_digit_entities(segment, text, text_lower, raw_text, results)
             )
         else:
             snils_spans = dl_spans = passport_spans = inn_spans = account_spans = set()
@@ -1272,10 +1316,24 @@ class RuPiiDetector:
         if has_two_digits:
             for m in _PHONE_RE.finditer(text):
                 span = (m.start(), m.end())
-                win = _context_window(text_lower, m.start(), m.end())
+                win_start = max(0, m.start() - 80)
+                win_end = min(len(text_lower), m.end() + 40)
+                win = text_lower[win_start:win_end]
                 has_phone_ctx = bool(_PHONE_POS_RE.search(win))
-                if span in snils_spans and _SNILS_POS_RE.search(win) and not has_phone_ctx:
-                    continue
+                if span in snils_spans:
+                    p_rel_s = m.start() - win_start
+                    p_rel_e = m.end() - win_start
+                    has_local_snils = any(
+                        _same_clause(win, pm.start(), pm.end(), p_rel_s, p_rel_e)
+                        and not (pm.start() >= p_rel_e and _FOLLOWING_NUM_RE.match(win, pm.end()))
+                        for pm in _SNILS_POS_RE.finditer(win)
+                    )
+                    has_local_phone = any(
+                        _same_clause(win, ph.start(), ph.end(), p_rel_s, p_rel_e)
+                        for ph in _PHONE_POS_RE.finditer(win)
+                    )
+                    if has_local_snils and not has_local_phone:
+                        continue
                 raw = m.group(0)
                 digits = _digits(raw)
                 if len(digits) != 11:
