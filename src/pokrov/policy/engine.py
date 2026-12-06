@@ -43,8 +43,9 @@ class DeclarativePolicyEngine:
         profile: str | None = None,
     ) -> PolicyDecision:
         """Evaluate detections against the selected profile, custom rules, and overrides."""
-        effective_profile = profile or self._config.active_profile
-        prof = self._config.get_profile(profile)
+        cfg = self._config
+        effective_profile = profile or cfg.active_profile
+        prof = cfg.get_profile(profile)
         override_rules = prof.principal_overrides.get(principal, {})
         custom_by_name: dict[str, CustomPatternRule] = {cp.name: cp for cp in prof.custom_patterns}
 
@@ -134,9 +135,7 @@ class DeclarativePolicyEngine:
                     ordered_refs.append(ref)
 
         final_action = max_action(matched_actions) if matched_actions else prof.default_action
-        target_upstream = (
-            self._config.router.local_upstream if final_action == Action.ROUTE_LOCAL else None
-        )
+        target_upstream = cfg.router.local_upstream if final_action == Action.ROUTE_LOCAL else None
         http_status = 403 if final_action in {Action.BLOCK, Action.REQUIRE_APPROVAL} else 200
 
         if ordered_categories:

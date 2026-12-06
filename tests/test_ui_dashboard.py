@@ -920,6 +920,9 @@ async def test_runtime_profile_switch_syncs_pipeline_policy_audit_and_workers_gu
         after_dec = app.state.services.policy_engine.evaluate(pii_insp)
         assert after_dec.action == Action.ROUTE_LOCAL
 
+        pol_w1 = (await client.get("/api/policy")).json()
+        assert pol_w1["multi_worker"] is False
+
         # Audit event recorded for profile switch
         await app.state.audit_dispatcher.flush()
         events = app.state.audit_store.query(limit=10)
@@ -929,7 +932,7 @@ async def test_runtime_profile_switch_syncs_pipeline_policy_audit_and_workers_gu
         assert "balanced-152fz" in switch_evs[0].reason
         assert "strict-fstec-117" in switch_evs[0].reason
 
-    # Multi-worker guard (workers > 1): can_switch_to=False and POST -> 409
+    # Multi-worker guard (workers > 1): multi_worker=True, can_switch_to=False and POST -> 409
     mw_cfg = _make_ui_config(tmp_path / "w2", mock_only_upstreams=True, workers=2)
     mw_app = create_default_app(mw_cfg)
 
@@ -941,6 +944,7 @@ async def test_runtime_profile_switch_syncs_pipeline_policy_audit_and_workers_gu
         ) as mw_client,
     ):
         pol = (await mw_client.get("/api/policy")).json()
+        assert pol["multi_worker"] is True
         assert all(p["can_switch_to"] is False for p in pol["profiles"])
 
         r_409 = await mw_client.post(
@@ -1960,6 +1964,7 @@ function makePolicyPayload(overrides) {
     active_profile: "strict-fstec-117",
     policy_hash: "abcdef1234567890abcdef",
     demo_mode: true,
+    multi_worker: false,
     policy_yaml: "active_profile: strict-fstec-117\n",
     legal_disclaimer: "Disclaimer",
     profiles: [
@@ -2198,12 +2203,27 @@ async function runAllTests() {
     assert.ok(h.alerts[0].includes("A; B"));
     assert.ok(!h.alerts[0].includes("[object Object]"));
 
-    // Fallback to error.message
+    // Fallback to error.message (including HTTP 429 OpenAI rate_limit_error from enforce_quota)
     h.alerts.length = 0;
     pgResp = jsonResp(400, { error: { message: "Custom backend error" } });
     h.byId["btn-pg-run"].click();
     await flush();
     assert.ok(h.alerts[0].includes("Custom backend error"));
+
+    h.alerts.length = 0;
+    pgResp = jsonResp(429, {
+      error: {
+        message: "RPM quota exceeded (60/min)",
+        type: "rate_limit_error",
+        code: "rate_limit_exceeded",
+        request_id: "req-429"
+      }
+    });
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(h.alerts.length, 1);
+    assert.ok(h.alerts[0].includes("RPM quota exceeded (60/min)"));
+    assert.ok(!h.alerts[0].includes("HTTP 429"));
 
     // Fallback to HTTP <status> when detail[] has no msg
     h.alerts.length = 0;
@@ -2467,6 +2487,166 @@ async function runAllTests() {
     h.byId["btn-copy-yaml"].click();
     await flush();
     assert.strictEqual(unhandledRejections, 0, "Clipboard writeText rejections must be caught");
+  }
+
+  // --- TEST 10 (DEF-03): FINAL_OUTPUT subtitle/pill & workers > 1 policy mode/tooltips ---
+  {
+    const mkProf = (name, isActive, rank, allowCloud, rpm, rules, canSwitch) =>
+      Object.assign(mkProfile(name, isActive, rank, allowCloud, rpm, rules), {
+        can_switch_to: canSwitch
+      });
+    let policyPayload = makePolicyPayload({
+      demo_mode: true,
+      multi_worker: true,
+      profiles: [
+        mkProf("balanced-152fz", false, 2, true, 60, 10, false),
+        mkProf("strict-fstec-117", true, 3, false, 30, 12, false),
+        mkProf("dev-audit", false, 1, true, 120, 5, false)
+      ]
+    });
+    let pgResp = jsonResp(200, makePlaygroundPayload({
+      control_point: "final_output",
+      control_point_label_ru: "Ответ LLM",
+      action: "mask",
+      action_label_ru: "Маскирование",
+      blocked: false,
+      router: {
+        decision: "output",
+        label_ru: "Выходной фильтр ответа LLM",
+        upstream: "none",
+        model: ""
+      }
+    }));
+
+    const h = createHarness({
+      fetchHandler: async (url) => {
+        if (url === "/api/policy") return jsonResp(200, policyPayload);
+        if (url === "/api/playground") return pgResp;
+        if (url === "/api/stats") return jsonResp(200, makeStatsPayload());
+        if (url.startsWith("/api/events")) return jsonResp(200, { events: [] });
+        return jsonResp(200, { presets: [] });
+      }
+    });
+    await flush();
+
+    // 1. workers > 1 note and disabled profile buttons explain multi-worker lock
+    assert.ok(
+      h.byId["policy-mode-note"].textContent.includes("workers > 1"),
+      "Multi-worker policy note must explain workers > 1"
+    );
+    const mwCards = h.byId["profiles-grid"].children;
+    assert.strictEqual(mwCards.length, 3);
+    const mwInactiveBtn = mwCards[0].children.find((n) => n.tagName === "BUTTON");
+    assert.strictEqual(mwInactiveBtn.disabled, true);
+    assert.ok(
+      mwInactiveBtn.title.includes("workers > 1"),
+      "Multi-worker disabled button tooltip must explain workers > 1"
+    );
+    assert.ok(!mwInactiveBtn.title.includes("Понижение строгости"));
+
+    // 2. Fallback inference when multi_worker is omitted and active can_switch_to=false (prod)
+    const fallbackPayload = makePolicyPayload({
+      demo_mode: false,
+      profiles: [
+        mkProf("balanced-152fz", false, 2, true, 60, 10, false),
+        mkProf("strict-fstec-117", true, 3, false, 30, 12, false)
+      ]
+    });
+    delete fallbackPayload.multi_worker;
+    policyPayload = fallbackPayload;
+    h.tabButtons.policy.click();
+    await flush();
+    assert.ok(h.byId["policy-mode-note"].textContent.includes("workers > 1"));
+    assert.ok(
+      h.byId["policy-mode-note"].textContent.includes("downgrade"),
+      "Multi-worker production note must preserve downgrade policy notice"
+    );
+    const fbCard0 = h.byId["profiles-grid"].children[0];
+    const fbInactiveBtn = fbCard0.children.find((n) => n.tagName === "BUTTON");
+    assert.ok(fbInactiveBtn.title.includes("workers > 1"));
+
+    // 3. Single-worker production mode retains downgrade-forbidden message
+    policyPayload = makePolicyPayload({
+      demo_mode: false,
+      multi_worker: false,
+      profiles: [
+        mkProf("balanced-152fz", false, 2, true, 60, 10, false),
+        mkProf("strict-fstec-117", true, 3, false, 30, 12, true)
+      ]
+    });
+    h.tabButtons.policy.click();
+    await flush();
+    assert.ok(h.byId["policy-mode-note"].textContent.includes("Боевой режим"));
+    const prodCard0 = h.byId["profiles-grid"].children[0];
+    const prodInactiveBtn = prodCard0.children.find((n) => n.tagName === "BUTTON");
+    assert.strictEqual(prodInactiveBtn.disabled, true);
+    assert.ok(prodInactiveBtn.title.includes("Понижение строгости профиля запрещено"));
+
+    // 4. Non-blocked FINAL_OUTPUT with upstream="none" shows output-filter subtitle & pill-info
+    h.byId["pg-input"].value = "Ответ модели с секретом";
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.ok(
+      h.byId["res-router-sub"].textContent.includes("Проверка ответа LLM"),
+      "Non-blocked FINAL_OUTPUT must not claim transmission was cancelled"
+    );
+    assert.ok(!h.byId["res-router-sub"].textContent.includes("отменена"));
+    const outPill = h.byId["res-router-badge"].children[0];
+    assert.ok(outPill.classList.contains("pill-info"));
+
+    // 4b. Non-blocked FINAL_OUTPUT with action="route_local" hides inbound route_local banner
+    pgResp = jsonResp(200, makePlaygroundPayload({
+      control_point: "final_output",
+      control_point_label_ru: "Ответ LLM",
+      action: "route_local",
+      action_label_ru: "Локальный контур",
+      blocked: false,
+      router: {
+        decision: "output",
+        label_ru: "Выходной фильтр ответа LLM",
+        upstream: "none",
+        model: ""
+      }
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.strictEqual(
+      h.byId["res-masked-note"].classList.contains("hidden"),
+      true,
+      "FINAL_OUTPUT must not show inbound route_local redirection banner"
+    );
+
+    // 5. Blocked FINAL_OUTPUT with upstream="none" shows output-specific block wording & pill-crit
+    pgResp = jsonResp(200, makePlaygroundPayload({
+      control_point: "final_output",
+      control_point_label_ru: "Ответ LLM",
+      action: "block",
+      action_label_ru: "Блокировка",
+      blocked: true,
+      reason: "Blocked EchoLeak",
+      router: { decision: "block", label_ru: "Заблокировано шлюзом", upstream: "none", model: "" }
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.ok(
+      h.byId["res-router-sub"].textContent.includes("Выдача ответа модели клиенту заблокирована")
+    );
+    const blkPill = h.byId["res-router-badge"].children[0];
+    assert.ok(blkPill.classList.contains("pill-crit"));
+
+    // 6. Blocked USER_INPUT with upstream="none" keeps inbound cancellation wording
+    pgResp = jsonResp(200, makePlaygroundPayload({
+      control_point: "user_input",
+      control_point_label_ru: "Входной запрос",
+      action: "block",
+      action_label_ru: "Блокировка",
+      blocked: true,
+      reason: "Blocked prompt injection",
+      router: { decision: "block", label_ru: "Заблокировано шлюзом", upstream: "none", model: "" }
+    }));
+    h.byId["btn-pg-run"].click();
+    await flush();
+    assert.ok(h.byId["res-router-sub"].textContent.includes("отменена"));
   }
 
   console.log("ALL_APP_JS_BEHAVIOR_TESTS_PASSED");

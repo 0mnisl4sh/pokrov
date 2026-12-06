@@ -1055,6 +1055,7 @@ async def get_policy_state(request: Request) -> dict[str, Any]:
         "policy_hash": policy_hash(cfg),
         "allow_profile_override": cfg.server.allow_profile_override,
         "demo_mode": demo_mode,
+        "multi_worker": multi_worker,
         "profiles": profiles_out,
         "upstreams": upstreams_out,
         "policy_yaml": policy_yaml,

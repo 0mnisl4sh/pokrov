@@ -274,7 +274,7 @@
     if (decision === "local") {
       return "pill pill-ok";
     }
-    if (decision === "ru_cloud") {
+    if (decision === "ru_cloud" || decision === "output") {
       return "pill pill-info";
     }
     return "pill pill-warn";
@@ -393,9 +393,16 @@
     var routerBadge = document.getElementById("res-router-badge");
     clearNode(routerBadge);
     routerBadge.appendChild(el("span", routerPillClass(data.router.decision), data.router.label_ru));
+    var isFinalOutput =
+      data.control_point === "final_output" || data.router.decision === "output";
+    var isOutputFilter = !data.blocked && isFinalOutput;
     document.getElementById("res-router-sub").textContent =
       data.router.upstream === "none"
-        ? "Передача во внешние и локальные модели отменена"
+        ? isOutputFilter
+          ? "Проверка ответа LLM (маршрутизация апстрима не требуется)"
+          : isFinalOutput
+            ? "Выдача ответа модели клиенту заблокирована политикой"
+            : "Передача во внешние и локальные модели отменена"
         : "Upstream: " + data.router.upstream + " (" + data.router.model + ")";
 
     document.getElementById("res-latency").textContent = data.latency_ms.toFixed(2) + " ms";
@@ -416,7 +423,7 @@
       maskedPre.textContent = "[ЗАБЛОКИРОВАНО ПОЛИТИКОЙ] " + data.reason;
     } else {
       maskedPre.textContent = data.masked_text;
-      if (data.action === "route_local") {
+      if (data.action === "route_local" && !isOutputFilter) {
         maskedNote.textContent =
           "Политика route_local: запрос целиком перенаправлен в доверенный локальный контур без отправки в облако.";
         maskedNote.classList.remove("hidden");
@@ -763,18 +770,29 @@
         return;
       }
 
+      var profiles = data.profiles || [];
+      var isMultiWorker =
+        typeof data.multi_worker === "boolean"
+          ? data.multi_worker
+          : profiles.some(function (p) {
+              return p.is_active && p.can_switch_to === false;
+            });
+
       document.getElementById("hdr-profile").textContent = data.active_profile;
       document.getElementById("policy-hash-val").textContent = String(data.policy_hash || "").slice(0, 16) + "…";
-      document.getElementById("policy-mode-note").textContent = data.demo_mode
-        ? "Демо-режим / разрешено переключение профилей: доступно свободное сравнение всех профилей."
-        : "Боевой режим: понижение строгости профиля (downgrade) заблокировано политикой безопасности.";
+      document.getElementById("policy-mode-note").textContent = isMultiWorker
+        ? data.demo_mode
+          ? "Многопроцессный режим (workers > 1): переключение профиля через UI отключено; измените конфигурацию политики и перезапустите воркеры."
+          : "Боевой многопроцессный режим (workers > 1): переключение профиля через UI отключено (измените конфиг и перезапустите воркеры); понижение строгости (downgrade) заблокировано политикой."
+        : data.demo_mode
+          ? "Демо-режим / разрешено переключение профилей: доступно свободное сравнение всех профилей."
+          : "Боевой режим: понижение строгости профиля (downgrade) заблокировано политикой безопасности.";
       document.getElementById("policy-yaml-view").textContent = data.policy_yaml || "";
       document.getElementById("legal-disclaimer").textContent = data.legal_disclaimer || "";
 
       var pgSel = document.getElementById("pg-profile");
       var prevSel = pgSel.value;
       clearNode(pgSel);
-      var profiles = data.profiles || [];
       for (var i = 0; i < profiles.length; i++) {
         var opt = el("option", "", profiles[i].name);
         opt.value = profiles[i].name;
@@ -825,7 +843,9 @@
           btn.type = "button";
           btn.disabled = prof.is_active || !prof.can_switch_to;
           if (!prof.can_switch_to && !prof.is_active) {
-            btn.title = "Понижение строгости профиля запрещено в боевом режиме";
+            btn.title = isMultiWorker
+              ? "Переключение профиля в рантайме отключено при workers > 1: измените конфиг политики и перезапустите воркеры"
+              : "Понижение строгости профиля запрещено в боевом режиме";
           }
           btn.addEventListener("click", function () {
             switchProfile(prof.name);

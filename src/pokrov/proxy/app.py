@@ -73,6 +73,8 @@ logger = logging.getLogger("pokrov.proxy.app")
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _CYRILLIC_WORD_RE = re.compile(r"[А-Яа-яЁё]{2,}")
+_MAX_SESSION_ID_LEN = 128
+_SESSION_ID_HASH_DOMAIN = b"pokrov:sid:v1:"
 
 _SECRET_PREFIXES = (
     "sk-",
@@ -446,6 +448,14 @@ class GatewayRuntime:
 
         return "anonymous"
 
+    @staticmethod
+    def _bound_session_id(value: str) -> str:
+        """Bound session identifier length via domain-separated SHA-256 without collisions."""
+        if len(value) <= _MAX_SESSION_ID_LEN:
+            return value
+        digest = hashlib.sha256(_SESSION_ID_HASH_DOMAIN + value.encode("utf-8")).hexdigest()[:32]
+        return f"sid:{digest}"
+
     def extract_session_id(
         self,
         headers: Mapping[str, str],
@@ -453,15 +463,15 @@ class GatewayRuntime:
         fallback_id: str,
         body_session: str | None = None,
     ) -> str:
-        """Resolve sanitized session identifier for Vault isolation."""
+        """Resolve sanitized, length-bounded session identifier for Vault isolation."""
         header_sid = _strip_control_chars(headers.get("x-pokrov-session-id", ""))
         if header_sid:
-            return header_sid
+            return self._bound_session_id(header_sid)
         if body_session:
             clean_body = _strip_control_chars(body_session)
             if clean_body:
-                return clean_body
-        return _strip_control_chars(fallback_id)
+                return self._bound_session_id(clean_body)
+        return self._bound_session_id(_strip_control_chars(fallback_id))
 
     def resolve_profile(
         self,
