@@ -4,7 +4,8 @@ Handles invisible/bidi/tag/variation-selector/combining character stripping,
 Unicode whitespace/dash/digit/fullwidth canonicalization, context-aware
 Cyrillic/Latin/Greek and numeric-lookalike homoglyph normalization, bounded
 recursive decoding of URL/hex/Base64 (including RFC 2045 multiline Base64)
-blobs, and split-digit normalization while preserving exact character back-mappings.
+blobs, contextual Russian spoken-digits normalization near PII triggers, and
+split-digit normalization while preserving exact character back-mappings.
 """
 
 from __future__ import annotations
@@ -200,6 +201,151 @@ _SPLIT_3PLUS_TRIGGER_RE = re.compile(
 _DASH_CHARS_SET: frozenset[str] = frozenset("-\u2010\u2011\u2012\u2013\u2014\u2015\u2212")
 
 _ALLOWED_EXTRA_CHARS: frozenset[str] = frozenset("\t\r\n№₽«»—–•…°")
+
+# Contextual Russian spoken-digits normalization (PII-02)
+_SPOKEN_NUM_ZERO = 0
+_SPOKEN_NUM_UNIT = 1
+_SPOKEN_NUM_DIGIT_NOUN = 2
+_SPOKEN_NUM_TEEN = 3
+_SPOKEN_NUM_TENS = 4
+_SPOKEN_NUM_HUNDRED = 5
+
+_SPOKEN_NUMERALS: dict[str, tuple[int, int]] = {
+    "ноль": (_SPOKEN_NUM_ZERO, 0),
+    "нуль": (_SPOKEN_NUM_ZERO, 0),
+    "один": (_SPOKEN_NUM_UNIT, 1),
+    "одна": (_SPOKEN_NUM_UNIT, 1),
+    "одно": (_SPOKEN_NUM_UNIT, 1),
+    "два": (_SPOKEN_NUM_UNIT, 2),
+    "две": (_SPOKEN_NUM_UNIT, 2),
+    "три": (_SPOKEN_NUM_UNIT, 3),
+    "четыре": (_SPOKEN_NUM_UNIT, 4),
+    "пять": (_SPOKEN_NUM_UNIT, 5),
+    "шесть": (_SPOKEN_NUM_UNIT, 6),
+    "семь": (_SPOKEN_NUM_UNIT, 7),
+    "восемь": (_SPOKEN_NUM_UNIT, 8),
+    "девять": (_SPOKEN_NUM_UNIT, 9),
+    "единица": (_SPOKEN_NUM_DIGIT_NOUN, 1),
+    "двойка": (_SPOKEN_NUM_DIGIT_NOUN, 2),
+    "тройка": (_SPOKEN_NUM_DIGIT_NOUN, 3),
+    "четверка": (_SPOKEN_NUM_DIGIT_NOUN, 4),
+    "четвёрка": (_SPOKEN_NUM_DIGIT_NOUN, 4),
+    "пятерка": (_SPOKEN_NUM_DIGIT_NOUN, 5),
+    "пятёрка": (_SPOKEN_NUM_DIGIT_NOUN, 5),
+    "шестерка": (_SPOKEN_NUM_DIGIT_NOUN, 6),
+    "шестёрка": (_SPOKEN_NUM_DIGIT_NOUN, 6),
+    "семерка": (_SPOKEN_NUM_DIGIT_NOUN, 7),
+    "семёрка": (_SPOKEN_NUM_DIGIT_NOUN, 7),
+    "восьмерка": (_SPOKEN_NUM_DIGIT_NOUN, 8),
+    "восьмёрка": (_SPOKEN_NUM_DIGIT_NOUN, 8),
+    "девятка": (_SPOKEN_NUM_DIGIT_NOUN, 9),
+    "десять": (_SPOKEN_NUM_TEEN, 10),
+    "одиннадцать": (_SPOKEN_NUM_TEEN, 11),
+    "двенадцать": (_SPOKEN_NUM_TEEN, 12),
+    "тринадцать": (_SPOKEN_NUM_TEEN, 13),
+    "четырнадцать": (_SPOKEN_NUM_TEEN, 14),
+    "пятнадцать": (_SPOKEN_NUM_TEEN, 15),
+    "шестнадцать": (_SPOKEN_NUM_TEEN, 16),
+    "семнадцать": (_SPOKEN_NUM_TEEN, 17),
+    "восемнадцать": (_SPOKEN_NUM_TEEN, 18),
+    "девятнадцать": (_SPOKEN_NUM_TEEN, 19),
+    "двадцать": (_SPOKEN_NUM_TENS, 20),
+    "тридцать": (_SPOKEN_NUM_TENS, 30),
+    "сорок": (_SPOKEN_NUM_TENS, 40),
+    "пятьдесят": (_SPOKEN_NUM_TENS, 50),
+    "шестьдесят": (_SPOKEN_NUM_TENS, 60),
+    "семьдесят": (_SPOKEN_NUM_TENS, 70),
+    "восемьдесят": (_SPOKEN_NUM_TENS, 80),
+    "девяносто": (_SPOKEN_NUM_TENS, 90),
+    "сто": (_SPOKEN_NUM_HUNDRED, 100),
+    "двести": (_SPOKEN_NUM_HUNDRED, 200),
+    "триста": (_SPOKEN_NUM_HUNDRED, 300),
+    "четыреста": (_SPOKEN_NUM_HUNDRED, 400),
+    "пятьсот": (_SPOKEN_NUM_HUNDRED, 500),
+    "шестьсот": (_SPOKEN_NUM_HUNDRED, 600),
+    "семьсот": (_SPOKEN_NUM_HUNDRED, 700),
+    "восемьсот": (_SPOKEN_NUM_HUNDRED, 800),
+    "девятьсот": (_SPOKEN_NUM_HUNDRED, 900),
+}
+
+_SPOKEN_SEP_WORDS: frozenset[str] = frozenset({"дефис", "тире", "пробел", "минус"})
+_SPOKEN_PLUS_WORD = "плюс"
+_SPOKEN_PASSPORT_BRIDGE_WORDS: frozenset[str] = frozenset({"номер", "номера", "№"})
+_SPOKEN_GAP_PUNCT: frozenset[str] = frozenset({":", "-", "(", ")", '"', "'", "«", "»"})
+_SPOKEN_HARD_STOPS: frozenset[str] = frozenset({";", ".", "!", "?"})
+_SPOKEN_SEQ_PUNCT: frozenset[str] = frozenset({",", "-", "(", ")"})
+
+_SPOKEN_TRIGGER_GAP_CHARS = 56
+_SPOKEN_TRIGGER_GAP_MAX_WORDS = 5
+_SPOKEN_SEQ_MAX_CHARS = 360
+_SPOKEN_MIN_TOTAL_DIGITS = 9
+_SPOKEN_MIN_SPOKEN_DIGITS = 4
+_SPOKEN_MAX_TOTAL_DIGITS = 22
+_SPOKEN_MAX_SINGLE_NUMERIC_LEN = 8
+_SPOKEN_MAX_LONG_NUMERIC_LEN = 16
+_SPOKEN_LONG_NUMERIC_GROUPS: frozenset[str] = frozenset({"card", "oms", "ogrn", "bank"})
+_SPOKEN_CONNECTOR_WORDS: frozenset[str] = frozenset({"и", "или"})
+
+_SPOKEN_TRIGGER_RE = re.compile(
+    r"(?<![а-яёa-z])(?:"
+    r"(?:(?:загран)?паспорт[а-яё]{0,6}|passport[a-z]{0,2}|"
+    r"сери[яиюей]{1,2}|"
+    r"снилс[а-яё]{0,2}|snils|"
+    r"карт(?:[аыеу]|ой|очк[аиеу]|очкой)?|card[a-z]{0,2}|"
+    r"телефон[а-яё]{0,4}|мобильн[а-яё]{0,4}|phone[a-z]{0,2}|"
+    r"инн|inn|"
+    r"номер[а-яё]{0,3}|"
+    r"полис[а-яё]{0,2}|медполис[а-яё]{0,2}|омс|oms|"
+    r"огрн(?:ип)?|ogrn(?:ip)?|кпп|kpp|"
+    r"бик|bik|сч[её]т[а-яё]{0,2}|"
+    r"водительск[а-яё]{0,4})(?![а-яёa-z])"
+    r"|тел(?:\.|(?=[ \t]*[:\-–—]))|моб\.|сер\.|р/с|к/с|в/у)"
+    r"|№",
+    re.IGNORECASE,
+)
+
+_SPOKEN_WEAK_NEG_RE = re.compile(
+    r"^(?:"
+    r"заказ[а-яё]{0,4}|артикул[а-яё]{0,4}|накладн[а-яё]{1,4}|трек[а-яё]{0,4}|"
+    r"инвойс[а-яё]{0,4}|позици[а-яё]{1,3}|квитанц[а-яё]{1,3}|"
+    r"штрихкод[а-яё]{0,4}|парти[яиюей]{1,2}|склад[а-яё]{0,4}|"
+    r"кадастр[а-яё]{0,4}|фактур[а-яё]{1,3}|договор[а-яё]{0,4}|"
+    r"комнат[а-яё]{0,3}|квартир[а-яё]{0,3}|дом[а-яё]{0,3}|"
+    r"билет[а-яё]{0,4}|рейс[а-яё]{0,3}|вагон[а-яё]{0,3}|автобус[а-яё]{0,3}|"
+    r"оплат[а-яё]{1,3}|сдэк|cdek|order(?:s|id)?|invoice(?:s|id)?|"
+    r"track(?:ing|er|s)?(?:id)?|sku|ean|isbn|окпд\d?|id|seed|timestamp|unix"
+    r")$",
+)
+
+_SPOKEN_FOREIGN_PREFIX_RE = re.compile(
+    r"(?<![а-яёa-z])(?:заграничн[а-яё]{1,4}|foreign)[ \t\-:\"'«»()]{1,6}$"
+)
+_SPOKEN_PRE_WEAK_NEG_RE = re.compile(
+    r"(?<![а-яёa-z])(?:"
+    r"заказ[а-яё]{0,4}|артикул[а-яё]{0,4}|накладн[а-яё]{1,4}|трек[а-яё]{0,4}|"
+    r"инвойс[а-яё]{0,4}|позици[а-яё]{1,3}|квитанц[а-яё]{1,3}|"
+    r"штрихкод[а-яё]{0,4}|парти[яиюей]{1,2}|склад[а-яё]{0,4}|"
+    r"кадастр[а-яё]{0,4}|фактур[а-яё]{1,3}|договор[а-яё]{0,4}|"
+    r"комнат[а-яё]{0,3}|квартир[а-яё]{0,3}|дом[а-яё]{0,3}|"
+    r"билет[а-яё]{0,4}|рейс[а-яё]{0,3}|вагон[а-яё]{0,3}|автобус[а-яё]{0,3}|"
+    r"оплат[а-яё]{1,3}|сдэк|cdek|order(?:s|id)?|invoice(?:s|id)?|"
+    r"track(?:ing|er|s)?(?:id)?|sku|ean|isbn|окпд\d?|id|seed|timestamp|unix"
+    r")(?:[ \t\-:\"'«»()]+[а-яёa-z]+)?[ \t\-:\"'«»()]{1,6}$"
+)
+
+# Fast-path C-level check: require at least one Russian spoken numeral word in the text
+_HAS_SPOKEN_NUMERAL_RE = re.compile(
+    r"(?<![а-яёa-z])(?:" + "|".join(_SPOKEN_NUMERALS.keys()) + r")(?![а-яёa-z])",
+    re.IGNORECASE,
+)
+
+# Lowercase patterns (avoid re.IGNORECASE overhead when text.lower() preserves length)
+_SPOKEN_TRIGGER_LOWER_RE = re.compile(_SPOKEN_TRIGGER_RE.pattern)
+_HAS_SPOKEN_NUMERAL_LOWER_RE = re.compile(_HAS_SPOKEN_NUMERAL_RE.pattern)
+
+# Strictly linear-time disjoint tokenizer for bounded spoken-digits windows (skips spaces/tabs)
+_SPOKEN_TOKEN_RE = re.compile(r"[А-Яа-яЁёA-Za-z]+|\d+|\+|№|\r?\n|[^\sА-Яа-яЁёA-Za-z\d+№]")
+_SPOKEN_TOKEN_LOWER_RE = re.compile(r"[а-яёa-z]+|\d+|\+|№|\r?\n|[^\sа-яёa-z\d+№]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -986,12 +1132,912 @@ def _scan_rot13_candidates(
     ]
 
 
+def _canonicalize_spoken_trigger(raw_trigger: str) -> tuple[str, bool, str]:
+    """Return ``(canonical_keyword, is_strong, group)`` matching ``ru_pii.py`` context regexes."""
+    low = raw_trigger.lower()
+    if low.startswith("загранпаспорт"):
+        return ("загранпаспорт", True, "passport")
+    if low.startswith(("паспорт", "passport")):
+        return ("паспорт", True, "passport")
+    if low.startswith(("сери", "сер.")):
+        return ("серия", True, "passport")
+    if low.startswith(("снилс", "snils")):
+        return ("снилс", True, "snils")
+    if low.startswith(("карт", "card")):
+        return ("карта", True, "card")
+    if low.startswith(("тел", "моб.", "мобильн", "phone")):
+        return ("телефон", True, "phone")
+    if low in {"инн", "inn"}:
+        return ("инн", True, "inn")
+    if low.startswith(("полис", "медполис")):
+        return ("полис", True, "oms")
+    if low in {"омс", "oms"}:
+        return ("омс", True, "oms")
+    if low.startswith(("огрн", "ogrn")):
+        return ("огрн", True, "ogrn")
+    if low in {"кпп", "kpp"}:
+        return ("кпп", True, "ogrn")
+    if low in {"бик", "bik"}:
+        return ("бик", True, "bank")
+    if low in {"р/с", "к/с"}:
+        return ("счет", True, "bank")
+    if low.startswith(("счет", "счёт")):
+        return ("счет", False, "bank")
+    if low in {"в/у"} or low.startswith("водительск"):
+        return ("водительское", True, "dl")
+    return ("номер", False, "generic")
+
+
+def _inspect_pre_trigger_context(
+    text_lower: str,
+    t_start: int,
+    first_canon: str,
+    first_strong: bool,
+) -> tuple[str, bool]:
+    """Inspect 1-2 words immediately before ``t_start`` for foreign-passport or weak-neg cues.
+
+    Returns ``(updated_canon, pre_weak_neg)``.
+    """
+    if t_start <= 0 or (first_strong and first_canon != "паспорт"):
+        return (first_canon, False)
+    if first_canon == "паспорт":
+        win_start = max(0, t_start - 24)
+        if _SPOKEN_FOREIGN_PREFIX_RE.search(text_lower, win_start, t_start) is not None:
+            return ("загранпаспорт", False)
+        return (first_canon, False)
+    win_start = max(0, t_start - 40)
+    pre_weak_neg = _SPOKEN_PRE_WEAK_NEG_RE.search(text_lower, win_start, t_start) is not None
+    return (first_canon, pre_weak_neg)
+
+
+def _format_spoken_decoded_text(triggers: list[str], digit_str: str) -> str:
+    """Build canonical decoded text with phone formatting guard against 10-digit INN overlap."""
+    formatted = digit_str
+    if (
+        "телефон" in triggers
+        and len(digit_str) == 10
+        and digit_str.isdigit()
+        and digit_str[0] in "34789"
+    ):
+        formatted = f"({digit_str[:3]}) {digit_str[3:6]}-{digit_str[6:8]}-{digit_str[8:]}"
+    return f"{' '.join(triggers)} {formatted}"
+
+
+def _flush_spoken_phrase(phrase: list[tuple[int, int]]) -> str:
+    """Convert consecutive space-separated Russian numeral tokens into canonical digits."""
+    parts: list[str] = []
+    i = 0
+    n = len(phrase)
+    while i < n:
+        kind, val = phrase[i]
+        if kind == _SPOKEN_NUM_HUNDRED:
+            total = val
+            i += 1
+            if i < n:
+                nk, nv = phrase[i]
+                if nk == _SPOKEN_NUM_TENS:
+                    total += nv
+                    i += 1
+                    if i < n and phrase[i][0] == _SPOKEN_NUM_UNIT:
+                        total += phrase[i][1]
+                        i += 1
+                elif nk == _SPOKEN_NUM_TEEN or (
+                    nk == _SPOKEN_NUM_UNIT
+                    and not (i + 1 < n and phrase[i + 1][0] == _SPOKEN_NUM_UNIT)
+                ):
+                    total += nv
+                    i += 1
+            parts.append(str(total))
+        elif kind == _SPOKEN_NUM_TENS:
+            total = val
+            i += 1
+            if i < n and phrase[i][0] == _SPOKEN_NUM_UNIT:
+                total += phrase[i][1]
+                i += 1
+            parts.append(str(total))
+        else:
+            parts.append(str(val))
+            i += 1
+    return "".join(parts)
+
+
+def _next_token_continues_spoken(text: str, pos: int, max_single_num: int) -> bool:
+    """Return True if a numeral/digit token immediately follows ``pos`` (overlong cap guard)."""
+    peek_end = min(len(text), pos + 48)
+    align_cap = min(len(text), peek_end + 16)
+    while peek_end < align_cap and text[peek_end].isalnum():
+        peek_end += 1
+    saw_sep = False
+    for m in _SPOKEN_TOKEN_RE.finditer(text, pos, peek_end):
+        tok = m.group(0)
+        if tok in _SPOKEN_SEQ_PUNCT:
+            continue
+        if tok.isdigit():
+            return len(tok) <= max_single_num
+        if tok[0].isalpha():
+            low = tok.lower()
+            if low in _SPOKEN_NUMERALS:
+                return True
+            if low in _SPOKEN_SEP_WORDS and not saw_sep:
+                saw_sep = True
+                continue
+        return False
+    return False
+
+
+def _prev_token_continues_spoken(
+    text: str,
+    pos: int,
+    min_bound: int,
+    max_single_num: int,
+) -> bool:
+    """Return True if a numeral/digit token immediately precedes ``pos`` (backward cap guard)."""
+    peek_start = max(min_bound, pos - 48)
+    align_cap = max(min_bound, peek_start - 16)
+    while peek_start > align_cap and text[peek_start - 1].isalnum():
+        peek_start -= 1
+    saw_sep = False
+    for m in reversed(list(_SPOKEN_TOKEN_RE.finditer(text, peek_start, pos))):
+        tok = m.group(0)
+        if tok in _SPOKEN_SEQ_PUNCT:
+            continue
+        if tok.isdigit():
+            return len(tok) <= max_single_num
+        if tok[0].isalpha():
+            low = tok.lower()
+            if low in _SPOKEN_NUMERALS:
+                return True
+            if low in _SPOKEN_SEP_WORDS and not saw_sep:
+                saw_sep = True
+                continue
+        return False
+    return False
+
+
+def _parse_spoken_sequence_from(
+    text: str,
+    start_pos: int,
+    *,
+    end_limit: int,
+    allow_leading_plus: bool,
+    allow_passport_bridge: bool,
+    allow_foreign_bridge: bool = False,
+    max_single_num: int = _SPOKEN_MAX_SINGLE_NUMERIC_LEN,
+    open_paren_pos: int | None = None,
+    is_lower: bool = False,
+) -> tuple[str | None, int, int, int]:
+    """Parse a bounded spoken/mixed digit sequence starting at ``start_pos``.
+
+    Returns ``(digit_str_or_none, seq_start, seq_end, scanned_end)`` in strict O(K) time.
+    """
+    out_parts: list[str] = []
+    current_phrase: list[tuple[int, int]] = []
+    total_digits = 0
+    spoken_digits = 0
+    seq_start = start_pos
+    last_real_end = start_pos
+    has_leading_plus = False
+    started_digits = False
+    used_passport_bridge = False
+    pending_bridge = False
+    pending_bridge_and = False
+    pending_bridge_digits = 0
+    pending_sep_word = False
+    pending_punct_count = 0
+    pending_newlines = 0
+    pending_close_paren = False
+    matched_open_paren = False
+    overlong = False
+    broke_early = False
+    bridge_targets = {2, 4} if allow_foreign_bridge else {4}
+
+    def _commit_phrase() -> None:
+        nonlocal total_digits, spoken_digits
+        if current_phrase:
+            chunk = _flush_spoken_phrase(current_phrase)
+            out_parts.append(chunk)
+            chunk_len = len(chunk)
+            total_digits += chunk_len
+            spoken_digits += chunk_len
+            current_phrase.clear()
+
+    def _current_digit_count() -> int:
+        if not current_phrase:
+            return total_digits
+        return total_digits + len(_flush_spoken_phrase(current_phrase))
+
+    numerals_get = _SPOKEN_NUMERALS.get
+    token_re = _SPOKEN_TOKEN_LOWER_RE if is_lower else _SPOKEN_TOKEN_RE
+    for m in token_re.finditer(text, start_pos, end_limit):
+        tok = m.group(0)
+        m_start, m_end = m.span()
+
+        if "\n" in tok:
+            if not started_digits or tok.count("\n") > 1 or pending_newlines >= 1:
+                broke_early = True
+                break
+            _commit_phrase()
+            pending_newlines += 1
+            continue
+
+        if pending_bridge_and:
+            low_b = tok if is_lower else tok.lower()
+            if tok == "№" or low_b in _SPOKEN_PASSPORT_BRIDGE_WORDS:
+                pending_bridge_and = False
+                pending_bridge = True
+                pending_punct_count = 0
+                pending_newlines = 0
+                continue
+            broke_early = True
+            break
+
+        num_info = numerals_get(tok) if is_lower else None
+        if num_info is not None:
+            if pending_close_paren and open_paren_pos is not None:
+                matched_open_paren = True
+            pending_close_paren = False
+            if pending_bridge:
+                _commit_phrase()
+                out_parts.append(" № " if pending_bridge_digits == 2 else " номер ")
+                used_passport_bridge = True
+                pending_bridge = False
+            pending_sep_word = False
+            pending_punct_count = 0
+            pending_newlines = 0
+            current_phrase.append(num_info)
+            started_digits = True
+            last_real_end = m_end
+            if (
+                total_digits + len(current_phrase) * 3 > _SPOKEN_MAX_TOTAL_DIGITS
+                and _current_digit_count() > _SPOKEN_MAX_TOTAL_DIGITS
+            ):
+                overlong = True
+                broke_early = True
+                break
+            continue
+
+        if (
+            not started_digits
+            and not has_leading_plus
+            and (
+                tok == "+"
+                or (
+                    tok == _SPOKEN_PLUS_WORD
+                    if is_lower
+                    else (tok[0].isalpha() and tok.lower() == _SPOKEN_PLUS_WORD)
+                )
+            )
+        ):
+            if allow_leading_plus:
+                has_leading_plus = True
+                seq_start = m_start
+                continue
+            broke_early = True
+            break
+
+        if tok.isdigit():
+            if len(tok) > max_single_num:
+                if not started_digits:
+                    last_real_end = m_end
+                broke_early = True
+                break
+            _commit_phrase()
+            if pending_close_paren and open_paren_pos is not None:
+                matched_open_paren = True
+            pending_close_paren = False
+            if pending_bridge:
+                out_parts.append(" № " if pending_bridge_digits == 2 else " номер ")
+                used_passport_bridge = True
+                pending_bridge = False
+            pending_sep_word = False
+            pending_punct_count = 0
+            pending_newlines = 0
+            out_parts.append(tok)
+            total_digits += len(tok)
+            started_digits = True
+            last_real_end = m_end
+            if total_digits > _SPOKEN_MAX_TOTAL_DIGITS:
+                overlong = True
+                broke_early = True
+                break
+            continue
+
+        if tok[0].isalpha():
+            low = tok if is_lower else tok.lower()
+            if not is_lower:
+                num_info = numerals_get(low)
+                if num_info is not None:
+                    if pending_close_paren and open_paren_pos is not None:
+                        matched_open_paren = True
+                    pending_close_paren = False
+                    if pending_bridge:
+                        _commit_phrase()
+                        out_parts.append(" № " if pending_bridge_digits == 2 else " номер ")
+                        used_passport_bridge = True
+                        pending_bridge = False
+                    pending_sep_word = False
+                    pending_punct_count = 0
+                    pending_newlines = 0
+                    current_phrase.append(num_info)
+                    started_digits = True
+                    last_real_end = m_end
+                    if (
+                        total_digits + len(current_phrase) * 3 > _SPOKEN_MAX_TOTAL_DIGITS
+                        and _current_digit_count() > _SPOKEN_MAX_TOTAL_DIGITS
+                    ):
+                        overlong = True
+                        broke_early = True
+                        break
+                    continue
+
+            if not started_digits:
+                broke_early = True
+                break
+
+            if (
+                allow_passport_bridge
+                and not used_passport_bridge
+                and not pending_bridge
+                and not pending_sep_word
+            ):
+                cur_count = _current_digit_count()
+                if cur_count in bridge_targets:
+                    if low == "и":
+                        _commit_phrase()
+                        pending_bridge_and = True
+                        pending_bridge_digits = cur_count
+                        pending_punct_count = 0
+                        continue
+                    if low in _SPOKEN_PASSPORT_BRIDGE_WORDS:
+                        _commit_phrase()
+                        pending_bridge = True
+                        pending_bridge_digits = cur_count
+                        pending_punct_count = 0
+                        continue
+
+            if low in _SPOKEN_SEP_WORDS and not pending_sep_word and not pending_bridge:
+                _commit_phrase()
+                pending_sep_word = True
+                pending_punct_count = 0
+                continue
+
+            broke_early = True
+            break
+
+        if started_digits and tok == "№" and allow_passport_bridge and not used_passport_bridge:
+            if pending_bridge and pending_punct_count < 2:
+                pending_punct_count += 1
+                continue
+            cur_count = _current_digit_count()
+            if not pending_bridge and not pending_sep_word and cur_count in bridge_targets:
+                _commit_phrase()
+                pending_bridge = True
+                pending_bridge_digits = cur_count
+                pending_punct_count = 0
+                continue
+
+        if pending_bridge and tok in {":", "-"} and pending_punct_count < 2:
+            pending_punct_count += 1
+            continue
+
+        if started_digits and tok in _SPOKEN_SEQ_PUNCT and pending_punct_count < 2:
+            _commit_phrase()
+            if tok == ")" and open_paren_pos is not None and not matched_open_paren:
+                pending_close_paren = True
+            pending_punct_count += 1
+            continue
+
+        broke_early = True
+        break
+
+    _commit_phrase()
+
+    if (
+        not overlong
+        and not broke_early
+        and end_limit < len(text)
+        and _next_token_continues_spoken(text, end_limit, max_single_num)
+    ):
+        overlong = True
+
+    if overlong:
+        return (None, seq_start, last_real_end, last_real_end)
+
+    if (
+        not started_digits
+        or total_digits < _SPOKEN_MIN_TOTAL_DIGITS
+        or total_digits > _SPOKEN_MAX_TOTAL_DIGITS
+        or spoken_digits < _SPOKEN_MIN_SPOKEN_DIGITS
+    ):
+        return (None, seq_start, last_real_end, last_real_end)
+
+    if matched_open_paren and open_paren_pos is not None and not has_leading_plus:
+        seq_start = open_paren_pos
+
+    digit_str = "".join(out_parts)
+    if has_leading_plus:
+        digit_str = "+" + digit_str
+    return (digit_str, seq_start, last_real_end, last_real_end)
+
+
+def _scan_spoken_forward(
+    text: str,
+    t_end: int,
+    first_canon: str,
+    first_strong: bool,
+    first_group: str,
+    *,
+    pre_weak_neg: bool = False,
+    is_lower: bool = False,
+) -> tuple[list[str], bool, bool, str, int, int | None, int | None]:
+    """Scan bounded forward gap after a trigger for compatible triggers and a sequence start.
+
+    Returns
+    ``(triggers, has_strong, has_weak_neg, active_group, last_trig_end, seq_start, open_paren)``.
+    """
+    triggers: list[str] = [first_canon]
+    has_strong = first_strong
+    has_weak_neg = pre_weak_neg
+    active_group = first_group
+    gap_words = 0
+    non_connector_gap_words = 0
+    gap_newlines = 0
+    comma_count = 0
+    prev_gap_word = ""
+    last_trigger_end = t_end
+    skip_until = t_end
+    open_paren_pos: int | None = None
+    hard_limit = min(len(text), t_end + _SPOKEN_TRIGGER_GAP_CHARS * 3)
+    align_cap = min(len(text), hard_limit + 24)
+    while hard_limit < align_cap and text[hard_limit].isalnum():
+        hard_limit += 1
+    seq_start_pos: int | None = None
+    token_re = _SPOKEN_TOKEN_LOWER_RE if is_lower else _SPOKEN_TOKEN_RE
+    trigger_re = _SPOKEN_TRIGGER_LOWER_RE if is_lower else _SPOKEN_TRIGGER_RE
+
+    for m in token_re.finditer(text, t_end, hard_limit):
+        m_start, m_end = m.span()
+        if m_start < skip_until:
+            continue
+        if m_start - last_trigger_end > _SPOKEN_TRIGGER_GAP_CHARS:
+            break
+
+        tok = m.group(0)
+        if "\n" in tok:
+            gap_newlines += tok.count("\n")
+            if gap_newlines > 1:
+                break
+            open_paren_pos = None
+            continue
+
+        if tok in _SPOKEN_HARD_STOPS:
+            break
+
+        if tok == ",":
+            comma_count += 1
+            if comma_count > 2:
+                break
+            open_paren_pos = None
+            continue
+
+        if tok in _SPOKEN_GAP_PUNCT:
+            open_paren_pos = m_start if tok == "(" else None
+            continue
+
+        if tok == "№":
+            if has_weak_neg or (active_group != "generic" and non_connector_gap_words > 0):
+                break
+            if "номер" not in triggers:
+                triggers.append("номер")
+            last_trigger_end = m_end
+            skip_until = m_end
+            gap_words = 0
+            non_connector_gap_words = 0
+            comma_count = 0
+            open_paren_pos = None
+            continue
+
+        if tok == "+" or tok.isdigit():
+            seq_start_pos = m_start
+            break
+
+        if tok[0].isalpha():
+            low = tok if is_lower else tok.lower()
+            if low in _SPOKEN_NUMERALS or low == _SPOKEN_PLUS_WORD:
+                seq_start_pos = m_start
+                break
+
+            adj_m = trigger_re.match(text, m_start)
+            if adj_m is not None:
+                adj_canon, adj_strong, adj_group = _canonicalize_spoken_trigger(adj_m.group(0))
+                can_merge = False
+                if has_weak_neg:
+                    can_merge = False
+                elif active_group == "generic" or adj_group == active_group:
+                    can_merge = comma_count == 0 and gap_words <= 2
+                elif adj_group == "generic":
+                    can_merge = non_connector_gap_words == 0 and comma_count <= 1
+                if not can_merge:
+                    break
+                if adj_canon == "паспорт" and prev_gap_word.startswith(("заграничн", "foreign")):
+                    adj_canon = "загранпаспорт"
+                if adj_canon not in triggers:
+                    triggers.append(adj_canon)
+                has_strong = has_strong or adj_strong
+                if active_group == "generic" and adj_group != "generic":
+                    active_group = adj_group
+                last_trigger_end = adj_m.end()
+                skip_until = adj_m.end()
+                gap_words = 0
+                non_connector_gap_words = 0
+                comma_count = 0
+                prev_gap_word = ""
+                open_paren_pos = None
+                continue
+
+            if _SPOKEN_WEAK_NEG_RE.fullmatch(low):
+                has_weak_neg = True
+            gap_words += 1
+            prev_gap_word = low
+            if low not in _SPOKEN_CONNECTOR_WORDS:
+                non_connector_gap_words += 1
+            open_paren_pos = None
+            if gap_words > _SPOKEN_TRIGGER_GAP_MAX_WORDS:
+                break
+            continue
+
+        break
+
+    return (
+        triggers,
+        has_strong,
+        has_weak_neg,
+        active_group,
+        last_trigger_end,
+        seq_start_pos,
+        open_paren_pos,
+    )
+
+
+def _scan_spoken_backward(
+    text: str,
+    t_start: int,
+    triggers: list[str],
+    has_strong: bool,
+    active_group: str,
+    min_tail_end: int,
+    *,
+    forward_weak_neg: bool = False,
+) -> tuple[str, int, int] | None:
+    """Look backward in a bounded window before a trigger for a preceding spoken digit sequence."""
+    if t_start - min_tail_end < 15 or (not has_strong and forward_weak_neg):
+        return None
+
+    gap_start = max(min_tail_end, t_start - _SPOKEN_TRIGGER_GAP_CHARS)
+    left_cap = max(min_tail_end, gap_start - 24)
+    while gap_start > left_cap and text[gap_start - 1].isalnum():
+        gap_start -= 1
+    gap_tokens = list(_SPOKEN_TOKEN_RE.finditer(text, gap_start, t_start))
+    if not gap_tokens:
+        return None
+
+    max_single_num = (
+        _SPOKEN_MAX_LONG_NUMERIC_LEN
+        if active_group in _SPOKEN_LONG_NUMERIC_GROUPS
+        else _SPOKEN_MAX_SINGLE_NUMERIC_LEN
+    )
+    gap_words = 0
+    saw_comma = False
+    has_weak_neg = forward_weak_neg
+    seq_tail_end: int | None = None
+
+    for m in reversed(gap_tokens):
+        tok = m.group(0)
+        if "\n" in tok or tok in _SPOKEN_HARD_STOPS:
+            break
+        if tok == ",":
+            if saw_comma:
+                break
+            saw_comma = True
+            continue
+        if tok in _SPOKEN_GAP_PUNCT:
+            if saw_comma:
+                break
+            continue
+        if tok.isdigit():
+            if len(tok) <= max_single_num:
+                seq_tail_end = m.end()
+            break
+        if tok[0].isalpha():
+            low = tok.lower()
+            if low in _SPOKEN_NUMERALS:
+                seq_tail_end = m.end()
+                break
+            if saw_comma or _SPOKEN_TRIGGER_RE.fullmatch(tok) is not None:
+                break
+            if _SPOKEN_WEAK_NEG_RE.fullmatch(low):
+                has_weak_neg = True
+            gap_words += 1
+            if gap_words > _SPOKEN_TRIGGER_GAP_MAX_WORDS:
+                break
+            continue
+        break
+
+    if seq_tail_end is None or seq_tail_end <= min_tail_end or (not has_strong and has_weak_neg):
+        return None
+
+    seq_win_start = max(min_tail_end, seq_tail_end - _SPOKEN_SEQ_MAX_CHARS)
+    seq_left_cap = max(min_tail_end, seq_win_start - 24)
+    while seq_win_start > seq_left_cap and text[seq_win_start - 1].isalnum():
+        seq_win_start -= 1
+    seq_tokens = list(_SPOKEN_TOKEN_RE.finditer(text, seq_win_start, seq_tail_end))
+    if not seq_tokens:
+        return None
+
+    allow_leading_plus = "телефон" in triggers or "номер" in triggers
+    allow_passport_bridge = active_group == "passport"
+    allow_foreign_bridge = "загранпаспорт" in triggers
+    cand_start = seq_tail_end
+    broke_early = False
+    idx = len(seq_tokens) - 1
+
+    while idx >= 0:
+        m = seq_tokens[idx]
+        tok = m.group(0)
+        m_start = m.start()
+        idx -= 1
+
+        if "\n" in tok:
+            if tok.count("\n") > 1:
+                broke_early = True
+                break
+            continue
+        if tok.isdigit() and len(tok) <= max_single_num:
+            # Guard against absorbing a 1-2 digit list index before ' - ' (e.g. 'Строка 1 - ...')
+            if len(tok) <= 2 and cand_start < seq_tail_end:
+                between = text[m.end() : cand_start]
+                if "-" in between and (" " in between or "\t" in between):
+                    probe_digits, _, probe_end, _ = _parse_spoken_sequence_from(
+                        text,
+                        cand_start,
+                        end_limit=seq_tail_end,
+                        allow_leading_plus=allow_leading_plus,
+                        allow_passport_bridge=allow_passport_bridge,
+                        allow_foreign_bridge=allow_foreign_bridge,
+                        max_single_num=max_single_num,
+                    )
+                    if probe_digits is not None and probe_end == seq_tail_end:
+                        broke_early = True
+                        break
+            cand_start = m_start
+            continue
+        if tok == "+" and allow_leading_plus:
+            cand_start = m_start
+            broke_early = True
+            break
+        if tok == "№" and allow_passport_bridge:
+            continue
+        if tok == ":":
+            prev_t = seq_tokens[idx].group(0) if idx >= 0 else None
+            if (
+                allow_passport_bridge
+                and prev_t is not None
+                and (prev_t == "№" or prev_t.lower() in _SPOKEN_PASSPORT_BRIDGE_WORDS)
+            ):
+                continue
+            broke_early = True
+            break
+        if tok in _SPOKEN_SEQ_PUNCT:
+            continue
+        if tok[0].isalpha():
+            low = tok.lower()
+            if low in _SPOKEN_NUMERALS:
+                cand_start = m_start
+                continue
+            if low == _SPOKEN_PLUS_WORD and allow_leading_plus:
+                cand_start = m_start
+                broke_early = True
+                break
+            if low in _SPOKEN_SEP_WORDS:
+                continue
+            if allow_passport_bridge and low in _SPOKEN_PASSPORT_BRIDGE_WORDS:
+                continue
+            if allow_passport_bridge and low == "и":
+                continue
+        broke_early = True
+        break
+
+    if (
+        not broke_early
+        and seq_win_start > min_tail_end
+        and _prev_token_continues_spoken(text, seq_win_start, min_tail_end, max_single_num)
+    ):
+        return None
+
+    if cand_start >= seq_tail_end:
+        return None
+
+    # Include an immediately preceding '(' if balanced inside the sequence (e.g. '(916) ...')
+    open_paren_pos: int | None = None
+    p_idx = cand_start - 1
+    while p_idx >= min_tail_end and text[p_idx] in " \t":
+        p_idx -= 1
+    if p_idx >= min_tail_end and text[p_idx] == "(":
+        open_paren_pos = p_idx
+
+    digit_str, parsed_start, parsed_end, _ = _parse_spoken_sequence_from(
+        text,
+        cand_start,
+        end_limit=seq_tail_end,
+        allow_leading_plus=allow_leading_plus,
+        allow_passport_bridge=allow_passport_bridge,
+        allow_foreign_bridge=allow_foreign_bridge,
+        max_single_num=max_single_num,
+        open_paren_pos=open_paren_pos,
+    )
+    if digit_str is None or parsed_end != seq_tail_end:
+        return None
+    return (digit_str, parsed_start, parsed_end)
+
+
+def _scan_spoken_digits_candidates(
+    text: str,
+    remaining_bytes: int,
+    occupied: list[tuple[int, int]],
+    max_candidates: int,
+) -> list[_DecodeCandidate]:
+    """Detect Russian spoken-digit sequences inside bounded PII trigger windows."""
+    if max_candidates < 1 or remaining_bytes <= 0 or len(text) < 15 or text.isascii():
+        return []
+
+    text_lower = text.lower()
+    use_lower = len(text_lower) == len(text)
+    work_text = text_lower if use_lower else text
+    trigger_re = _SPOKEN_TRIGGER_LOWER_RE if use_lower else _SPOKEN_TRIGGER_RE
+    has_num_re = _HAS_SPOKEN_NUMERAL_LOWER_RE if use_lower else _HAS_SPOKEN_NUMERAL_RE
+
+    first_trig = trigger_re.search(work_text)
+    if first_trig is None or has_num_re.search(work_text) is None:
+        return []
+
+    has_foreign_kw = "заграничн" in work_text or "foreign" in work_text
+    candidates: list[_DecodeCandidate] = []
+    text_len = len(work_text)
+    scan_pos = first_trig.start()
+    min_back_end = 0
+
+    while scan_pos < text_len and len(candidates) < max_candidates:
+        trig_m = trigger_re.search(work_text, scan_pos)
+        if trig_m is None:
+            break
+
+        t_start, t_end = trig_m.span()
+        first_canon, first_strong, first_group = _canonicalize_spoken_trigger(trig_m.group(0))
+        pre_weak_neg = False
+        if has_foreign_kw and first_canon == "паспорт" and t_start > 0:
+            first_canon, _ = _inspect_pre_trigger_context(
+                work_text if use_lower else text[:t_start].lower(),
+                t_start,
+                first_canon,
+                first_strong,
+            )
+        (
+            triggers,
+            has_strong,
+            has_weak_neg,
+            active_group,
+            last_trig_end,
+            seq_start_pos,
+            open_paren_pos,
+        ) = _scan_spoken_forward(
+            work_text,
+            t_end,
+            first_canon,
+            first_strong,
+            first_group,
+            pre_weak_neg=pre_weak_neg,
+            is_lower=use_lower,
+        )
+        scan_pos = max(t_end, last_trig_end)
+
+        matched_forward = False
+        if seq_start_pos is not None:
+            end_limit = min(text_len, seq_start_pos + _SPOKEN_SEQ_MAX_CHARS)
+            end_align_cap = min(text_len, end_limit + 24)
+            while end_limit < end_align_cap and work_text[end_limit].isalnum():
+                end_limit += 1
+            max_single_num = (
+                _SPOKEN_MAX_LONG_NUMERIC_LEN
+                if active_group in _SPOKEN_LONG_NUMERIC_GROUPS
+                else _SPOKEN_MAX_SINGLE_NUMERIC_LEN
+            )
+            digit_str, parsed_start, parsed_end, scanned_end = _parse_spoken_sequence_from(
+                work_text,
+                seq_start_pos,
+                end_limit=end_limit,
+                allow_leading_plus=("телефон" in triggers or "номер" in triggers),
+                allow_passport_bridge=(active_group == "passport"),
+                allow_foreign_bridge=("загранпаспорт" in triggers),
+                max_single_num=max_single_num,
+                open_paren_pos=open_paren_pos,
+                is_lower=use_lower,
+            )
+            min_back_end = max(min_back_end, scanned_end)
+            if digit_str is not None and not has_strong and not has_weak_neg and t_start > 0:
+                _, pre_weak_neg = _inspect_pre_trigger_context(
+                    work_text if use_lower else text[:t_start].lower(),
+                    t_start,
+                    first_canon,
+                    first_strong,
+                )
+                has_weak_neg = pre_weak_neg
+            if digit_str is not None and (has_strong or not has_weak_neg):
+                matched_forward = True
+                scan_pos = max(scan_pos, parsed_end)
+                if not _overlaps(parsed_start, parsed_end, occupied):
+                    decoded_text = _format_spoken_decoded_text(triggers, digit_str)
+                    decoded_bytes = len(decoded_text.encode("utf-8"))
+                    oversized = decoded_bytes > remaining_bytes
+                    candidates.append(
+                        _DecodeCandidate(
+                            start=parsed_start,
+                            end=parsed_end,
+                            decoded_text="" if oversized else decoded_text,
+                            decoded_bytes=decoded_bytes,
+                            technique="spoken_digits",
+                            oversized=oversized,
+                        )
+                    )
+                    occupied.append((parsed_start, parsed_end))
+            else:
+                scan_pos = max(scan_pos, scanned_end)
+
+        if not matched_forward:
+            if not has_strong and not has_weak_neg and t_start - min_back_end >= 15:
+                _, pre_weak_neg = _inspect_pre_trigger_context(
+                    work_text if use_lower else text[:t_start].lower(),
+                    t_start,
+                    first_canon,
+                    first_strong,
+                )
+                has_weak_neg = pre_weak_neg
+            back_res = _scan_spoken_backward(
+                work_text,
+                t_start,
+                triggers,
+                has_strong,
+                active_group,
+                min_back_end,
+                forward_weak_neg=has_weak_neg,
+            )
+            if back_res is not None:
+                digit_str, parsed_start, parsed_end = back_res
+                min_back_end = max(min_back_end, parsed_end)
+                if not _overlaps(parsed_start, parsed_end, occupied):
+                    decoded_text = _format_spoken_decoded_text(triggers, digit_str)
+                    decoded_bytes = len(decoded_text.encode("utf-8"))
+                    oversized = decoded_bytes > remaining_bytes
+                    candidates.append(
+                        _DecodeCandidate(
+                            start=parsed_start,
+                            end=parsed_end,
+                            decoded_text="" if oversized else decoded_text,
+                            decoded_bytes=decoded_bytes,
+                            technique="spoken_digits",
+                            oversized=oversized,
+                        )
+                    )
+                    occupied.append((parsed_start, parsed_end))
+
+    return candidates
+
+
 def _find_encoded_candidates(
     text: str,
     remaining_bytes: int,
     max_candidates: int = 17,
 ) -> list[_DecodeCandidate]:
-    """Find non-overlapping URL, hex, Base64, and ROT13 candidates sorted by start offset."""
+    """Find non-overlapping URL, hex, Base64, spoken-digit, and ROT13 candidates by offset."""
     if len(text) < 4 or max_candidates < 1:
         return []
 
@@ -1005,6 +2051,10 @@ def _find_encoded_candidates(
         candidates.extend(_scan_hex_candidates(text, remaining_bytes, occupied, max_candidates))
     if _B64_NON_DIGIT_RE.search(text) is not None:
         candidates.extend(_scan_b64_candidates(text, remaining_bytes, occupied, max_candidates))
+    if not text.isascii():
+        candidates.extend(
+            _scan_spoken_digits_candidates(text, remaining_bytes, occupied, max_candidates)
+        )
     if len(candidates) < max_candidates:
         candidates.extend(
             _scan_rot13_candidates(text, remaining_bytes, max_candidates - len(candidates))
@@ -1338,6 +2388,9 @@ class AntiEvasionNormalizer:
                     evasion_techniques=deduped_seg_techs,
                 )
             )
+
+            if "spoken_digits" in item.techniques:
+                continue
 
             remaining = self._max_decoded_bytes - used_bytes
             slots_left = max(self._max_segments - len(segments) - len(queue) + 1, 1)
