@@ -20,9 +20,3 @@ build/
 !.env.example
 .DS_Store
 Thumbs.db
-
-# Local planning & prompt notes
-ORCHESTRATOR_PROMPT.md
-PROJECT_PLAN.md
-REFERENCES.md
-docs/DEFENSE_GUIDE.md
